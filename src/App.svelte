@@ -56,9 +56,13 @@
     addImageToVideoReference,
     videoReferenceSlotsFree,
     addOutputImageAsPreciseReference,
+    sendImageBytesToImageEdit,
+    sendOutputImageToImageEdit,
+    imageUrlToPngBytes,
     useOutputImageAsControl,
     useImageUrlAsControl,
   } from "./lib/utils/galleryActions.js";
+  import { isCanvasManagedPrompt } from "./lib/utils/inpaintResultBridge.js";
   import { fileToNovelAiBase64 } from "./lib/utils/novelaiImage.js";
   import { NAI_REF_STYLE, NOVELAI_MAX_DIRECTOR_REFERENCES } from "./lib/utils/novelaiModels.js";
   import { H3_MAX_REF_IMAGES } from "./lib/utils/videoParams.js";
@@ -1594,6 +1598,18 @@
         { label: locale.t("gallery.open_in_tagger"), action: () => { void tagger.openWithImageUrl(url); currentPage = "tagger"; } },
         { label: "", action: () => {}, separator: true },
         { label: locale.t("gallery.inpaint"), action: () => void inpaintLightboxPreview() },
+        {
+          label: locale.t("gallery.send_to_image_edit"),
+          action: () =>
+            void imageUrlToPngBytes(url)
+              .then((bytes) => sendImageBytesToImageEdit(bytes, `edit_ref_${Date.now()}.png`))
+              .then((ok) => {
+                if (ok) {
+                  currentPage = "generate";
+                  gallery.closeLightbox();
+                }
+              }),
+        },
         ...(!generation.isNovelAi && !generation.isComfyPartner
           ? [
               {
@@ -1635,6 +1651,20 @@
       { label: "", action: () => {}, separator: true },
       { label: locale.t("gallery.img2img"), action: () => img2imgImage(image) },
       { label: locale.t("gallery.inpaint"), action: () => inpaintImage(image) },
+      ...(!isVideoImage(image)
+        ? [
+            {
+              label: locale.t("gallery.send_to_image_edit"),
+              action: () =>
+                void sendOutputImageToImageEdit(image).then((ok) => {
+                  if (ok) {
+                    currentPage = "generate";
+                    gallery.closeLightbox();
+                  }
+                }),
+            },
+          ]
+        : []),
       ...(!isVideoImage(image) && !generation.isNovelAi && !generation.isComfyPartner
         ? [
             {
@@ -2592,7 +2622,13 @@
     // `created` (the saved filename, metadata) never reaches them. See addImages().
     const newImages = gallery.addImages(created);
     progress.setLastOutputForMode(mode, newImages[0]?.url ?? null, tabId);
-    if (mode === "inpainting" && generation.mode === "inpainting" && canvas.isCanvasMode && newImages[0]) {
+    if (
+      mode === "inpainting" &&
+      generation.mode === "inpainting" &&
+      canvas.isCanvasMode &&
+      newImages[0] &&
+      !isCanvasManagedPrompt(promptId)
+    ) {
       const sourceVersion = canvas.inpaintSourceVersion;
       void prepareLatestInpaintResult(newImages[0], sourceVersion);
     }

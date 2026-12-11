@@ -1,28 +1,77 @@
 <script lang="ts">
-  import { canvas } from "../../../stores/canvas.svelte.js";
+  import { canvas, type CanvasLayerType } from "../../../stores/canvas.svelte.js";
   import { locale } from "../../../stores/locale.svelte.js";
   import LayerItem from "./LayerItem.svelte";
 
-  type GroupKey = "mask" | "raster";
-
-  let collapsed = $state<Record<GroupKey, boolean>>({ mask: false, raster: false });
+  let collapsed = $state<Record<CanvasLayerType, boolean>>({
+    mask: false,
+    region: false,
+    controlnet: false,
+    raster: false,
+  });
 
   const maskLayers = $derived(canvas.sortedLayers.filter((l) => l.type === "mask"));
-  const rasterLayers = $derived(canvas.sortedLayers.filter((l) => l.type === "raster"));
+  const regionLayers = $derived(canvas.sortedLayers.filter((l) => l.type === "region"));
+  const controlnetLayers = $derived(canvas.sortedLayers.filter((l) => l.type === "controlnet"));
+  const rasterLayers = $derived.by(() => {
+    const rasters = canvas.sortedLayers.filter((l) => l.type === "raster");
+    const nonBase = rasters.filter((l) => !l.rasterSettings?.isBase);
+    const base = rasters.filter((l) => l.rasterSettings?.isBase);
+    return [...nonBase, ...base];
+  });
+
   const activeType = $derived(canvas.activeLayer?.type ?? null);
 
+  const activeMaskCount = $derived(
+    canvas.layers.filter((l) => l.type === "mask" && l.visible && (l.maskSettings?.enabled ?? true)).length,
+  );
+  const activeRegionCount = $derived(
+    canvas.layers.filter(
+      (l) =>
+        l.type === "region" &&
+        l.visible &&
+        (l.regionSettings?.enabled ?? true) &&
+        (l.regionSettings?.prompt?.trim().length ?? 0) > 0,
+    ).length,
+  );
+
   const groups = $derived([
-    { key: "mask" as GroupKey, titleKey: "canvas.mask_layers", addKey: "canvas.add_mask", layers: maskLayers },
-    { key: "raster" as GroupKey, titleKey: "canvas.raster_layers", addKey: "canvas.add_raster", layers: rasterLayers },
+    {
+      key: "mask" as CanvasLayerType,
+      titleKey: "canvas.mask_layers",
+      addKey: "canvas.add_mask",
+      accentClass: "text-rose-300",
+      layers: maskLayers,
+    },
+    {
+      key: "region" as CanvasLayerType,
+      titleKey: "canvas.region_layers",
+      addKey: "canvas.add_region",
+      accentClass: "text-amber-300",
+      layers: regionLayers,
+    },
+    {
+      key: "controlnet" as CanvasLayerType,
+      titleKey: "canvas.controlnet_layers",
+      addKey: "canvas.add_controlnet",
+      accentClass: "text-cyan-300",
+      layers: controlnetLayers,
+    },
+    {
+      key: "raster" as CanvasLayerType,
+      titleKey: "canvas.raster_layers",
+      addKey: "canvas.add_raster",
+      accentClass: "text-indigo-300",
+      layers: rasterLayers,
+    },
   ]);
 
-  function toggleGroup(key: GroupKey) {
+  function toggleGroup(key: CanvasLayerType) {
     collapsed = { ...collapsed, [key]: !collapsed[key] };
   }
 
-  function addToGroup(key: GroupKey) {
+  function addToGroup(key: CanvasLayerType) {
     canvas.addLayer(key);
-    // Adding a layer should reveal it, so make sure the group is open.
     collapsed = { ...collapsed, [key]: false };
   }
 </script>
@@ -48,7 +97,7 @@
           >
             <polyline points="9 18 15 12 9 6" />
           </svg>
-          <span class="text-xs font-medium {activeType === group.key ? 'text-neutral-200' : 'text-neutral-500'}">
+          <span class="text-xs font-medium {activeType === group.key ? group.accentClass : 'text-neutral-400'}">
             {locale.t(group.titleKey)}
           </span>
           <span class="px-1.5 rounded-full bg-neutral-800 text-[10px] text-neutral-400 tabular-nums">
@@ -66,9 +115,9 @@
 
       <!-- Group body -->
       {#if !collapsed[group.key]}
-        <div class="space-y-0.5 mt-1">
+        <div class="space-y-1 mt-1">
           {#if group.layers.length === 0}
-            <p class="px-2 py-1.5 text-[10px] text-neutral-600 italic">{locale.t('canvas.no_layers')}</p>
+            <p class="px-2 py-1 text-[10px] text-neutral-600 italic">{locale.t('canvas.no_layers')}</p>
           {:else}
             {#each group.layers as layer (layer.id)}
               <LayerItem {layer} />
@@ -78,4 +127,14 @@
       {/if}
     </div>
   {/each}
+
+  <div class="pt-1.5 border-t border-neutral-800/80 flex items-center justify-between text-[10px] text-neutral-500">
+    <span>{locale.t("canvas.chain_summary_label")}</span>
+    <span class="tabular-nums text-neutral-400">
+      {locale.t("canvas.chain_summary_counts", {
+        masks: String(activeMaskCount),
+        regions: String(activeRegionCount),
+      })}
+    </span>
+  </div>
 </div>

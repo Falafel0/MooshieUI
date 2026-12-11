@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { canvas, type ToolType } from "../../stores/canvas.svelte.js";
+  import { canvas, type CanvasLayerType, type ToolType } from "../../stores/canvas.svelte.js";
   import { generation } from "../../stores/generation.svelte.js";
   import { canvasHistory } from "../../stores/canvasHistory.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
@@ -7,6 +7,29 @@
   import { formatCombo, isTypingTarget, matchesCombo } from "../../utils/shortcuts.js";
   import BrushSettings from "./controls/BrushSettings.svelte";
   import ColorPicker from "./controls/ColorPicker.svelte";
+
+  const layerModeTabs: { type: CanvasLayerType; labelKey: string; activeClass: string }[] = [
+    {
+      type: "mask",
+      labelKey: "canvas.layer_type.mask",
+      activeClass: "border-rose-500/80 text-rose-200 bg-rose-500/15",
+    },
+    {
+      type: "region",
+      labelKey: "canvas.layer_type.region",
+      activeClass: "border-amber-500/80 text-amber-200 bg-amber-500/15",
+    },
+    {
+      type: "controlnet",
+      labelKey: "canvas.layer_type.controlnet",
+      activeClass: "border-cyan-500/80 text-cyan-200 bg-cyan-500/15",
+    },
+    {
+      type: "raster",
+      labelKey: "canvas.layer_type.raster",
+      activeClass: "border-indigo-500/80 text-indigo-200 bg-indigo-500/15",
+    },
+  ];
 
   const tools: { id: ToolType; labelKey: string; shortcutId: string; icon: string }[] = [
     {
@@ -67,10 +90,8 @@
     if (!canvas.isPointerOverStage) return;
     if (e.defaultPrevented || document.querySelector("[data-modal-open]")) return;
 
-    // Don't trigger if typing in an input
     if (isTypingTarget(e.target)) return;
 
-    // Undo/Redo
     if (shortcuts.matches("canvas.undo", e)) {
       e.preventDefault();
       canvasHistory.undo();
@@ -85,10 +106,9 @@
       return;
     }
 
-    // Delete key — clear active layer
     if (shortcuts.matches("canvas.clear_layer", e)) {
       const layer = canvas.activeLayer;
-      if (layer && !layer.locked && canvas.activeLayerId) {
+      if (layer && !layer.locked && !layer.rasterSettings?.isBase && canvas.activeLayerId) {
         e.preventDefault();
         canvasHistory.snapshot(layer.id);
         canvas.clearLayer(layer.id);
@@ -122,30 +142,23 @@
 
 <svelte:window onkeydown={handleKeyDown} />
 
-<div class="flex items-center gap-1 px-3 py-1.5 bg-neutral-900 border-b border-neutral-800">
+<div class="flex flex-wrap items-center gap-1 px-3 py-1.5 bg-neutral-900 border-b border-neutral-800">
   {#if generation.mode === "inpainting"}
-    <div class="flex items-center gap-1 mr-2">
-      <button
-        onclick={() => canvas.setInpaintDrawMode("mask")}
-        class="px-2 py-1 text-[10px] rounded border transition-colors {canvas.inpaintDrawMode === 'mask'
-          ? 'border-indigo-500 text-indigo-300 bg-indigo-500/10'
-          : 'border-neutral-700 text-neutral-400 hover:border-neutral-500 hover:text-neutral-200'}"
-        title={locale.t('canvas.inpaint_mask_mode')}
-      >
-        {locale.t('canvas.inpaint_mask')}
-      </button>
-      <button
-        onclick={() => canvas.setInpaintDrawMode("regular")}
-        class="px-2 py-1 text-[10px] rounded border transition-colors {canvas.inpaintDrawMode === 'regular'
-          ? 'border-indigo-500 text-indigo-300 bg-indigo-500/10'
-          : 'border-neutral-700 text-neutral-400 hover:border-neutral-500 hover:text-neutral-200'}"
-        title={locale.t('canvas.regular_inpaint_mode')}
-      >
-        {locale.t('canvas.regular_inpaint')}
-      </button>
+    <div class="flex items-center gap-1 mr-1">
+      {#each layerModeTabs as tab (tab.type)}
+        <button
+          onclick={() => canvas.focusOrCreateLayerType(tab.type)}
+          class="px-2 py-1 text-[10px] rounded border transition-colors {canvas.activeLayer?.type === tab.type
+            ? tab.activeClass
+            : 'border-neutral-700 text-neutral-400 hover:border-neutral-500 hover:text-neutral-200'}"
+          title={locale.t(tab.labelKey)}
+        >
+          {locale.t(tab.labelKey)}
+        </button>
+      {/each}
     </div>
 
-    <div class="w-px h-6 bg-neutral-700 mr-2"></div>
+    <div class="w-px h-6 bg-neutral-700 mr-1.5"></div>
   {/if}
 
   <!-- Tool buttons -->
@@ -165,15 +178,15 @@
     {/each}
   </div>
 
-  <div class="w-px h-6 bg-neutral-700 mx-2"></div>
+  <div class="w-px h-6 bg-neutral-700 mx-1.5"></div>
 
   <BrushSettings />
 
-  <div class="w-px h-6 bg-neutral-700 mx-2"></div>
+  <div class="w-px h-6 bg-neutral-700 mx-1.5"></div>
 
   <ColorPicker />
 
-  <div class="w-px h-6 bg-neutral-700 mx-2"></div>
+  <div class="w-px h-6 bg-neutral-700 mx-1.5"></div>
 
   <div class="flex items-center gap-1">
     <button
@@ -198,7 +211,7 @@
     </button>
   </div>
 
-  <div class="w-px h-6 bg-neutral-700 mx-2"></div>
+  <div class="w-px h-6 bg-neutral-700 mx-1.5"></div>
 
   <!-- Zoom controls -->
   <div class="flex items-center gap-1">

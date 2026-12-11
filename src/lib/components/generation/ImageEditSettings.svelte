@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { generation, EDIT_REFERENCE_SLOTS } from "../../stores/generation.svelte.js";
+  import { generation } from "../../stores/generation.svelte.js";
   import { models } from "../../stores/models.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
   import { uploadImageBytes, readClipboardImageSafe, downloadModel } from "../../utils/api.js";
+  import { getClipboardImageFile } from "../../utils/metadataImport.js";
   import { ipcListen } from "../../utils/ipc.js";
   import { onMount } from "svelte";
   import InfoTip from "../ui/InfoTip.svelte";
@@ -18,10 +19,6 @@
     type Krea2EditMethod,
   } from "../../utils/krea2Edit.js";
 
-  // Local object-URL previews, indexed by slot. Reference filenames live in the
-  // store (generation.editReferenceImages); previews are lost across reloads, in
-  // which case a stored filename still renders as a "set" slot without a thumbnail.
-  let previews = $state<(string | null)[]>(Array(EDIT_REFERENCE_SLOTS).fill(null));
   let uploadingSlot = $state<number | null>(null);
   let dropSlot = $state<number | null>(null);
   let pasteSlot = $state<number | null>(null);
@@ -34,7 +31,7 @@
     if (slotCount <= 3) return slotCount;
     let lastFilled = -1;
     for (let i = 0; i < slotCount; i++) {
-      if (generation.editReferenceImages[i] || previews[i]) lastFilled = i;
+      if (generation.editReferenceImages[i] || generation.editReferencePreviews[i]) lastFilled = i;
     }
     return Math.min(slotCount, Math.max(3, lastFilled + 2));
   });
@@ -143,8 +140,9 @@
     }
   }
 
-  onMount(async () => {
-    await ipcListen("download:progress", (event: any) => {
+  onMount(() => {
+    let unlisten: (() => void) | null = null;
+    void ipcListen("download:progress", (event: any) => {
       const data = event.payload as { downloaded: number; total: number; done: boolean };
       if (data.done) {
         dlBytes = 0;
@@ -153,7 +151,12 @@
         dlBytes = data.downloaded;
         dlTotal = data.total;
       }
+    }).then((fn) => {
+      unlisten = fn;
     });
+    return () => {
+      unlisten?.();
+    };
   });
 
   $effect(() => {
@@ -166,16 +169,39 @@
         return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      await handlePaste(pasteSlot);
+      await handlePaste(pasteSlot, getClipboardImageFile(event));
     };
     window.addEventListener("paste", onPaste, { capture: true });
     return () => window.removeEventListener("paste", onPaste, { capture: true });
   });
 
-  function setPreview(slot: number, url: string | null) {
-    const current = previews[slot];
-    if (current && current !== url) URL.revokeObjectURL(current);
-    previews = previews.map((p, i) => (i === slot ? url : p));
+  function bindTauriSlotDrop(node: HTMLElement, slot: number) {
+    let currentSlot = slot;
+    const handler = async (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string; filename?: string }>).detail;
+      const path = detail?.path;
+      if (!path) return;
+      try {
+        const { readFile } = await import("@tauri-apps/plugin-fs");
+        const bytes = await readFile(path);
+        const filename = detail.filename || `reference_${currentSlot + 1}.png`;
+        const ext = filename.split(".").pop()?.toLowerCase();
+        const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png";
+        const file = new File([bytes], filename, { type: mime });
+        await uploadToSlot(currentSlot, file);
+      } catch (err) {
+        console.error("Failed to handle Tauri drop for Image Edit slot:", err);
+      }
+    };
+    node.addEventListener("tauri-file-drop", handler);
+    return {
+      update(nextSlot: number) {
+        currentSlot = nextSlot;
+      },
+      destroy() {
+        node.removeEventListener("tauri-file-drop", handler);
+      },
+    };
   }
 
   /** Decode, optionally downscale to a sane max dimension, and report final size. */
@@ -252,15 +278,14 @@
   async function uploadToSlot(slot: number, file: File) {
     if (!file.type.startsWith("image/")) return;
     const prepared = await prepareImage(file);
-    setPreview(slot, URL.createObjectURL(prepared.file));
+    const previewUrl = URL.createObjectURL(prepared.file);
+    generation.setEditReference(slot, generation.editReferenceImages[slot] ?? null, previewUrl);
     uploadingSlot = slot;
     try {
       const buffer = await prepared.file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buffer));
       const result = await uploadImageBytes(bytes, prepared.file.name, generation.isNovelAi || generation.isComfyPartner);
-      generation.editReferenceImages = generation.editReferenceImages.map((v, i) =>
-        i === slot ? result.name : v,
-      );
+      generation.setEditReference(slot, result.name, previewUrl);
       // Slot 0 owns the output geometry for Qwen (Kontext re-scales internally),
       // unless Lock resolution is on, which keeps the user's own size. Krea 2
       // edits stay at or under 2 MP, its trained range.
@@ -279,16 +304,17 @@
       generation.saveSettings();
     } catch (e) {
       console.error("Failed to upload reference image:", e);
-      setPreview(slot, null);
-      generation.editReferenceImages = generation.editReferenceImages.map((v, i) =>
-        i === slot ? null : v,
-      );
+      generation.clearEditReference(slot);
     } finally {
       uploadingSlot = null;
     }
   }
 
-  async function handlePaste(slot: number) {
+  async function handlePaste(slot: number, clipboardFile?: File | null) {
+    if (clipboardFile && clipboardFile.type.startsWith("image/")) {
+      await uploadToSlot(slot, clipboardFile);
+      return;
+    }
     const bytes = await readClipboardImageSafe();
     if (!bytes) return;
     const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
@@ -297,10 +323,7 @@
   }
 
   function clearSlot(slot: number) {
-    setPreview(slot, null);
-    generation.editReferenceImages = generation.editReferenceImages.map((v, i) =>
-      i === slot ? null : v,
-    );
+    generation.clearEditReference(slot);
     generation.saveSettings();
   }
 
@@ -587,7 +610,7 @@
 
     {#each Array(visibleSlotCount) as _, slot (slot)}
       {@const filename = generation.editReferenceImages[slot]}
-      {@const preview = previews[slot]}
+      {@const preview = generation.editReferencePreviews[slot]}
       <div>
         {#if slotCount > 1}
           <span class="text-xs text-neutral-400 block mb-1.5">
@@ -602,6 +625,8 @@
         <div
           role="button"
           tabindex="0"
+          data-drop-zone={`image-edit-${slot}`}
+          use:bindTauriSlotDrop={slot}
           class="relative rounded-lg border border-dashed bg-neutral-800/40 min-h-[100px] flex flex-col items-center justify-center p-3 transition-colors {dropSlot ===
           slot
             ? 'border-indigo-500 bg-indigo-500/10'
@@ -650,7 +675,9 @@
                   accept="image/*"
                   class="hidden"
                   onchange={async (e) => {
-                    const file = (e.currentTarget as HTMLInputElement).files?.[0];
+                    const input = e.currentTarget as HTMLInputElement;
+                    const file = input.files?.[0];
+                    input.value = "";
                     if (file) await uploadToSlot(slot, file);
                   }}
                 />

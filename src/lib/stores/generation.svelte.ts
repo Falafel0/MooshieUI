@@ -990,6 +990,26 @@ class GenerationStore {
   styleReferenceImage = $state<string | null>(null);
   /** Image Edit mode reference images; slot 0 primary, slots 1-2 Qwen Edit Plus extras. */
   editReferenceImages = $state<(string | null)[]>(Array(EDIT_REFERENCE_SLOTS).fill(null));
+  /** In-memory preview URLs for Image Edit reference slots (survive mode/section toggles). */
+  editReferencePreviews = $state<(string | null)[]>(Array(EDIT_REFERENCE_SLOTS).fill(null));
+
+  setEditReference(slot: number, uploadedName: string | null, previewUrl: string | null) {
+    if (slot < 0 || slot >= EDIT_REFERENCE_SLOTS) return;
+    const prevPreview = this.editReferencePreviews[slot];
+    if (prevPreview && prevPreview !== previewUrl && prevPreview.startsWith("blob:")) {
+      URL.revokeObjectURL(prevPreview);
+    }
+    this.editReferenceImages = this.editReferenceImages.map((v, i) =>
+      i === slot ? uploadedName : v,
+    );
+    this.editReferencePreviews = this.editReferencePreviews.map((v, i) =>
+      i === slot ? previewUrl : v,
+    );
+  }
+
+  clearEditReference(slot: number) {
+    this.setEditReference(slot, null, null);
+  }
   /** Anima ReStyler reference adherence: 1.0 sticks to the reference, lower restyles harder. */
   editReferenceStrength = $state(1.0);
   /** Anima ReStyler drastic restyle: original split-screen inpaint recipe (stronger style change, ~2x generation area). */
@@ -1837,7 +1857,11 @@ class GenerationStore {
 
   /** In img2img/inpainting/outpainting/image_edit, the loaded source image owns width/height. */
   get hasAuthoritativeEditSource(): boolean {
-    if (this._mode === "image_edit") return !!this.editReferenceImages[0];
+    if (this._mode === "image_edit") {
+      return this.editReferenceImages
+        .slice(0, this.editReferenceSlotCount)
+        .some((v) => !!v && v.trim() !== "");
+    }
     return (
       (this._mode === "img2img" || this._mode === "inpainting" || this._mode === "outpainting") &&
       !!this.inputImage

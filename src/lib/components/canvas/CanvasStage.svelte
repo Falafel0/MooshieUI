@@ -2,17 +2,28 @@
   import { onMount, onDestroy } from "svelte";
   import Konva from "konva";
   import { generation } from "../../stores/generation.svelte.js";
-  import { canvas, type ToolType } from "../../stores/canvas.svelte.js";
+  import {
+    canvas,
+    type LayerDuplicateRequest,
+    type LayerHydrationRequest,
+    type LayerMergeRequest,
+  } from "../../stores/canvas.svelte.js";
   import { canvasHistory } from "../../stores/canvasHistory.svelte.js";
   import { progress } from "../../stores/progress.svelte.js";
   import { shortcuts } from "../../stores/shortcuts.svelte.js";
   import { isTypingTarget } from "../../utils/shortcuts.js";
+  import {
+    computeMaskBoundsFromAlpha,
+    dilateAlphaMask,
+    extractAlphaFromCanvas,
+    planMaskedCrop,
+    type CropPlan,
+  } from "../../utils/inpaintCrop.js";
   import { decodeSam3MaskToAlphaCanvas, tintAlphaMaskCanvas } from "../../utils/sam3.js";
   import ColorTooltip from "../ui/ColorTooltip.svelte";
 
-  // Hide the editable inpaint mask while a finished result is being previewed, so
-  // the clean output is visible. Keep it shown before any result, during a re-roll
-  // (progress.isGenerating), and once the user paints more mask (markMaskEdited).
+  // Hide editable mask/region overlays while a finished result is being previewed
+  // (unless Compare is toggled or user started painting again).
   const hideInpaintMask = $derived(canvas.shouldHideInpaintMask && !progress.isGenerating);
 
   let containerEl: HTMLDivElement | undefined = $state();
@@ -31,11 +42,11 @@
   let checkerRect: Konva.Rect | null = null;
   let borderRect: Konva.Rect | null = null;
   let checkerPatternCanvas: HTMLCanvasElement | null = null;
-  // Reference image layer (under paint layers)
-  let refLayer: Konva.Layer | null = null;
-  let refImageNode: Konva.Image | null = null;
-  let lastRefSource: string | null = null;
-  // Persisted mask preview layer (shows last exported/uploaded mask after remount)
+  // Pending result preview layer (sits above raster layers, below overlays)
+  let pendingResultLayer: Konva.Layer | null = null;
+  let pendingResultNode: Konva.Image | null = null;
+  let lastPendingResultSource: string | null = null;
+  // Persisted mask preview layer (legacy external preview)
   let persistedMaskLayer: Konva.Layer | null = null;
   let persistedMaskNode: Konva.Image | null = null;
   let lastMaskSource: string | null = null;
@@ -44,8 +55,10 @@
   let sam3MaskNode: Konva.Image | null = null;
   let sam3MaskSeq = 0;
   let sam3PointsGroup: Konva.Group | null = null;
-  // UI overlay layer (brush cursor, bounding box)
+  // UI overlay layer (brush cursor, SAM3 points, Neo-Forge crop box)
   let uiLayer: Konva.Layer | null = null;
+  let cropBoxGroup: Konva.Group | null = null;
+  let activeCropPlan: CropPlan | null = null;
 
   // Drawing state (not reactive — performance-critical)
   let isDrawing = false;
@@ -66,7 +79,7 @@
   let moveNodeStarts: Array<{ node: Konva.Node; x: number; y: number }> = [];
   let viewportRaf: number | null = null;
 
-  // Lasso tool state (points kept in canvas space; preview drawn on the UI layer in screen space)
+  // Lasso tool state
   let isLasso = false;
   let lassoPoints: number[] = [];
   let lassoPreviewLine: Konva.Line | null = null;
@@ -78,7 +91,6 @@
   let thumbRafs = new Map<string, number>();
   let thumbInitialized = new Set<string>();
 
-  // Container size
   let containerW = 0;
   let containerH = 0;
 
@@ -103,7 +115,6 @@
       cancelAnimationFrame(raf);
     }
     thumbRafs.clear();
-    // Drop the restore callback so a stale closure can't fire after unmount.
     canvasHistory.setOnRestored(null);
     canvas.setSam3Handlers(null, null);
     if (stage) {
@@ -126,14 +137,13 @@
       tooltipVisible = false;
       return;
     }
-    
+
     const pointerPos = stage.getPointerPosition();
     if (!pointerPos) {
       tooltipVisible = false;
       return;
     }
-    
-    // Sample color from all layers
+
     const compositeCanvas = stage.toCanvas({ pixelRatio: 1 });
     const ctx = compositeCanvas.getContext("2d")!;
     const pixel = ctx.getImageData(Math.round(pointerPos.x), Math.round(pointerPos.y), 1, 1).data;
@@ -163,38 +173,33 @@
 
     canvas.setStageRef(stage);
 
-    // Background layer (checkerboard)
     bgLayer = new Konva.Layer({ listening: false });
     stage.add(bgLayer);
     drawCheckerboard();
 
-    // Reference image layer (input/staged image underlay)
-    refLayer = new Konva.Layer({ listening: false });
-    stage.add(refLayer);
-    updateReferenceImage(canvas.effectiveReferenceImage);
+    pendingResultLayer = new Konva.Layer({ listening: false });
+    stage.add(pendingResultLayer);
 
-    // Persisted mask preview layer (sits above reference, below paint layers)
     persistedMaskLayer = new Konva.Layer({ listening: false });
     stage.add(persistedMaskLayer);
     updatePersistedMaskOverlay(canvas.persistedMaskPreviewUrl);
 
-    // Create Konva layers for each canvas layer
     syncKonvaLayers();
 
-    // SAM3 Magic Select overlay layer
     sam3OverlayLayer = new Konva.Layer({ listening: false });
     stage.add(sam3OverlayLayer);
 
-    // UI overlay layer
     uiLayer = new Konva.Layer({ listening: false });
     stage.add(uiLayer);
+
+    cropBoxGroup = new Konva.Group({ listening: false });
+    uiLayer.add(cropBoxGroup);
 
     sam3PointsGroup = new Konva.Group({ listening: false });
     uiLayer.add(sam3PointsGroup);
 
     canvas.setSam3Handlers(getSam3SourceCanvas, applySam3MaskCanvas);
 
-    // Brush cursor
     brushCursor = new Konva.Circle({
       radius: canvas.brushSettings.size / 2,
       stroke: "#ffffff",
@@ -205,20 +210,16 @@
     });
     uiLayer.add(brushCursor);
 
-    // Set history refs
     canvasHistory.setRefs(konvaLayers, canvas.canvasWidth, canvas.canvasHeight);
     canvasHistory.setOnRestored((layerIds) => {
       for (const id of layerIds) scheduleThumbRefresh(id);
+      refreshCropBoxOverlay();
     });
 
-    // Apply initial viewport
     applyViewport();
-
-    // Fit canvas to view
     canvas.zoomToFit(containerW, containerH);
     applyViewport();
 
-    // Event handlers
     stage.on("mousedown touchstart", handlePointerDown);
     stage.on("mousemove touchmove", handlePointerMove);
     stage.on("mouseup touchend", handlePointerUp);
@@ -228,92 +229,91 @@
     stage.on("contextmenu", (e) => e.evt.preventDefault());
 
     reorderStageLayers();
+    updatePendingResultImage(
+      !canvas.compareOriginal ? canvas.pendingResultPreviewUrl : null,
+    );
+    void processHydrationQueue(canvas.consumeLayerHydrations());
+    void processDuplicateQueue(canvas.consumeLayerDuplicates());
+    void processMergeQueue(canvas.consumeLayerMerges());
+    refreshCropBoxOverlay();
   }
 
   function reorderStageLayers() {
     if (!stage) return;
 
     bgLayer?.moveToBottom();
-    if (refLayer) {
-      refLayer.moveToBottom();
-      refLayer.moveUp();
-    }
-    if (persistedMaskLayer) {
-      persistedMaskLayer.moveToBottom();
-      persistedMaskLayer.moveUp();
-      persistedMaskLayer.moveUp();
-    }
 
     const sorted = [...canvas.layers].sort((a, b) => a.order - b.order);
-    for (const layer of sorted) {
-      const kLayer = konvaLayers.get(layer.id);
-      if (kLayer) kLayer.moveToTop();
+    const rasters = sorted.filter((l) => l.type === "raster");
+    const controlnets = sorted.filter((l) => l.type === "controlnet");
+    const regions = sorted.filter((l) => l.type === "region");
+    const masks = sorted.filter((l) => l.type === "mask");
+
+    for (const layer of rasters) {
+      konvaLayers.get(layer.id)?.moveToTop();
     }
 
+    pendingResultLayer?.moveToTop();
+
+    for (const layer of controlnets) {
+      konvaLayers.get(layer.id)?.moveToTop();
+    }
+    for (const layer of regions) {
+      konvaLayers.get(layer.id)?.moveToTop();
+    }
+    for (const layer of masks) {
+      konvaLayers.get(layer.id)?.moveToTop();
+    }
+
+    persistedMaskLayer?.moveToTop();
     sam3OverlayLayer?.moveToTop();
     uiLayer?.moveToTop();
   }
 
-  function updateReferenceImage(url: string | null) {
-    if (!refLayer) return;
+  function updatePendingResultImage(url: string | null) {
+    if (!pendingResultLayer) return;
 
     if (!url) {
-      lastRefSource = null;
-      if (refImageNode) {
-        refImageNode.destroy();
-        refImageNode = null;
+      lastPendingResultSource = null;
+      if (pendingResultNode) {
+        pendingResultNode.destroy();
+        pendingResultNode = null;
       }
-      refLayer.batchDraw();
+      pendingResultLayer.batchDraw();
       return;
     }
 
-    lastRefSource = url;
+    lastPendingResultSource = url;
     const img = new Image();
     img.onload = () => {
-      if (!refLayer || lastRefSource !== url) return;
-
-      const imageRatio = img.naturalWidth / img.naturalHeight;
-      const canvasRatio = canvas.canvasWidth / canvas.canvasHeight;
-
-      let drawWidth = canvas.canvasWidth;
-      let drawHeight = canvas.canvasHeight;
-      if (imageRatio > canvasRatio) {
-        drawHeight = canvas.canvasWidth / imageRatio;
-      } else {
-        drawWidth = canvas.canvasHeight * imageRatio;
-      }
-
-      const offsetX = (canvas.canvasWidth - drawWidth) / 2;
-      const offsetY = (canvas.canvasHeight - drawHeight) / 2;
-
-      if (!refImageNode) {
-        refImageNode = new Konva.Image({
+      if (!pendingResultLayer || lastPendingResultSource !== url) return;
+      if (!pendingResultNode) {
+        pendingResultNode = new Konva.Image({
           image: img,
-          x: offsetX,
-          y: offsetY,
-          width: drawWidth,
-          height: drawHeight,
+          x: 0,
+          y: 0,
+          width: canvas.canvasWidth,
+          height: canvas.canvasHeight,
           listening: false,
-          opacity: 0.95,
+          opacity: 1,
         });
-        refLayer.add(refImageNode);
+        pendingResultLayer.add(pendingResultNode);
       } else {
-        refImageNode.image(img);
-        refImageNode.x(offsetX);
-        refImageNode.y(offsetY);
-        refImageNode.width(drawWidth);
-        refImageNode.height(drawHeight);
+        pendingResultNode.image(img);
+        pendingResultNode.x(0);
+        pendingResultNode.y(0);
+        pendingResultNode.width(canvas.canvasWidth);
+        pendingResultNode.height(canvas.canvasHeight);
       }
-
       reorderStageLayers();
-      refLayer.batchDraw();
+      pendingResultLayer.batchDraw();
     };
     img.onerror = () => {
-      if (!refLayer || lastRefSource !== url) return;
-      if (refImageNode) {
-        refImageNode.destroy();
-        refImageNode = null;
-        refLayer.batchDraw();
+      if (!pendingResultLayer || lastPendingResultSource !== url) return;
+      if (pendingResultNode) {
+        pendingResultNode.destroy();
+        pendingResultNode = null;
+        pendingResultLayer.batchDraw();
       }
     };
     img.src = url;
@@ -321,9 +321,13 @@
 
   function parseHexColor(hex: string): { r: number; g: number; b: number } {
     const clean = hex.replace("#", "");
-    const value = clean.length === 3
-      ? clean.split("").map((ch) => ch + ch).join("")
-      : clean;
+    const value =
+      clean.length === 3
+        ? clean
+            .split("")
+            .map((ch) => ch + ch)
+            .join("")
+        : clean;
     const num = Number.parseInt(value, 16);
     if (!Number.isFinite(num)) return { r: 255, g: 51, b: 51 };
     return {
@@ -428,7 +432,6 @@
     if (!bgLayer) return;
     bgLayer.destroyChildren();
 
-    // Use one pattern-filled rect instead of thousands of tiles for smooth panning.
     if (!checkerPatternCanvas) {
       const tileSize = 16;
       const pattern = document.createElement("canvas");
@@ -458,7 +461,6 @@
       bgLayer.add(checkerRect);
     }
 
-    // Canvas border
     borderRect = new Konva.Rect({
       x: 0,
       y: 0,
@@ -473,41 +475,41 @@
     bgLayer.batchDraw();
   }
 
-  // Sync Konva layers with canvas store layers
   function syncKonvaLayers() {
     if (!stage) return;
 
     const sorted = [...canvas.layers].sort((a, b) => a.order - b.order);
 
     for (const layer of sorted) {
-      const effectiveVisible =
-        layer.visible && !(layer.type === "mask" && hideInpaintMask);
+      const isOverlayType = layer.type === "mask" || layer.type === "region";
+      const effectiveVisible = layer.visible && !(isOverlayType && hideInpaintMask);
       if (!konvaLayers.has(layer.id)) {
         const kLayer = new Konva.Layer({
           id: layer.id,
           opacity: layer.opacity,
           visible: effectiveVisible,
         });
-
-        // Clip to canvas bounds
         kLayer.clip({
           x: 0,
           y: 0,
           width: canvas.canvasWidth,
           height: canvas.canvasHeight,
         });
-
         stage.add(kLayer);
-
         konvaLayers.set(layer.id, kLayer);
       } else {
         const kLayer = konvaLayers.get(layer.id)!;
         kLayer.opacity(layer.opacity);
         kLayer.visible(effectiveVisible);
+        kLayer.clip({
+          x: 0,
+          y: 0,
+          width: canvas.canvasWidth,
+          height: canvas.canvasHeight,
+        });
       }
     }
 
-    // Remove any Konva layers that no longer exist in store
     for (const [id, kLayer] of konvaLayers) {
       if (!canvas.layers.find((l) => l.id === id)) {
         kLayer.destroy();
@@ -526,8 +528,13 @@
       borderRect.strokeWidth(1 / zoom);
     }
 
-    // Apply to all content layers (bg + reference + persisted mask + canvas layers + sam3 overlay), but NOT the UI layer.
-    const layers = [bgLayer, refLayer, persistedMaskLayer, ...konvaLayers.values(), sam3OverlayLayer];
+    const layers = [
+      bgLayer,
+      pendingResultLayer,
+      persistedMaskLayer,
+      ...konvaLayers.values(),
+      sam3OverlayLayer,
+    ];
     for (const layer of layers) {
       if (!layer) continue;
       layer.scaleX(zoom);
@@ -537,11 +544,13 @@
     }
 
     renderSam3Points();
+    renderCropBoxGroup();
     stage.batchDraw();
   }
 
-  // Get pointer position in canvas coordinates (accounting for zoom/pan)
-  function getCanvasPos(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>): { x: number; y: number } | null {
+  function getCanvasPos(
+    e: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+  ): { x: number; y: number } | null {
     if (!stage) return null;
     const pointerPos = stage.getPointerPosition();
     if (!pointerPos) return null;
@@ -558,29 +567,14 @@
     return konvaLayers.get(canvas.activeLayerId) ?? null;
   }
 
-  function isInpaintMaskMode(): boolean {
-    return generation.mode === "inpainting" && canvas.inpaintDrawMode === "mask";
-  }
-
   function isInpaintingMode(): boolean {
     return generation.mode === "inpainting";
   }
 
-  function getMaskTargetLayer(): { layer: (typeof canvas.layers)[number]; kLayer: Konva.Layer } | null {
-    const maskLayer = canvas.layers.find((l) => l.type === "mask");
-    if (!maskLayer || maskLayer.locked) return null;
-
-    const kLayer = konvaLayers.get(maskLayer.id) ?? null;
-    if (!kLayer) return null;
-
-    return { layer: maskLayer, kLayer };
-  }
-
-  function getDrawingTargetLayer(): { layer: (typeof canvas.layers)[number]; kLayer: Konva.Layer } | null {
-    if (isInpaintMaskMode()) {
-      return getMaskTargetLayer();
-    }
-
+  function getDrawingTargetLayer(): {
+    layer: (typeof canvas.layers)[number];
+    kLayer: Konva.Layer;
+  } | null {
     const layer = canvas.activeLayer;
     if (!layer || layer.locked) return null;
 
@@ -590,8 +584,32 @@
     return { layer, kLayer };
   }
 
+  function getDrawStyleForLayer(layer: (typeof canvas.layers)[number]): {
+    color: string;
+    opacity: number;
+  } {
+    if (layer.type === "mask") {
+      return {
+        color: layer.maskSettings?.color ?? canvas.maskOverlayColor,
+        opacity: 1,
+      };
+    }
+    if (layer.type === "region") {
+      return {
+        color: layer.regionSettings?.color ?? "#f59e0b",
+        opacity: 1,
+      };
+    }
+    return {
+      color: canvas.foregroundColor,
+      opacity: canvas.brushSettings.opacity,
+    };
+  }
+
   async function autoCommitMaskIfNeeded() {
-    if (!isInpaintMaskMode()) return;
+    if (generation.mode !== "inpainting") return;
+    const layer = canvas.activeLayer;
+    if (layer?.type !== "mask") return;
     try {
       await canvas.syncMaskToGeneration(getMaskCanvas(), false);
     } catch (error) {
@@ -599,7 +617,6 @@
     }
   }
 
-  // Regenerate the small pixel preview shown for a layer in the layer panel.
   function refreshLayerThumbnail(id: string) {
     const kLayer = konvaLayers.get(id);
     if (!kLayer) return;
@@ -609,15 +626,17 @@
     const maxDim = Math.max(w, h);
     if (maxDim <= 0) return;
 
-    // The viewport is applied as a layer transform; reset it so the thumbnail
-    // captures canvas-space pixels at a fixed scale, then restore it.
     const origScale = kLayer.scaleX();
     const origX = kLayer.x();
     const origY = kLayer.y();
+    const origOpacity = kLayer.opacity();
+    const origVisible = kLayer.visible();
     kLayer.scaleX(1);
     kLayer.scaleY(1);
     kLayer.x(0);
     kLayer.y(0);
+    kLayer.opacity(1);
+    kLayer.visible(true);
 
     let url: string | null = null;
     try {
@@ -635,13 +654,13 @@
       kLayer.scaleY(origScale);
       kLayer.x(origX);
       kLayer.y(origY);
+      kLayer.opacity(origOpacity);
+      kLayer.visible(origVisible);
     }
 
     if (url) canvas.setLayerThumbnail(id, url);
   }
 
-  // Coalesce thumbnail regeneration to one per frame per layer so painting
-  // never regenerates a thumbnail mid-stroke.
   function scheduleThumbRefresh(id: string) {
     if (thumbRafs.has(id)) return;
     const raf = requestAnimationFrame(() => {
@@ -660,8 +679,163 @@
     });
   }
 
-  // Re-hydrate a preserved inpaint mask (tinted, transparent-bg data URL) onto
-  // the freshly-rebuilt mask layer after a base swap or an inpaint-base undo.
+  function convertMaskImageToTintedCanvas(
+    img: HTMLImageElement,
+    hexColor: string,
+    targetW: number,
+    targetH: number,
+  ): HTMLCanvasElement {
+    const tmp = document.createElement("canvas");
+    tmp.width = targetW;
+    tmp.height = targetH;
+    const ctx = tmp.getContext("2d")!;
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    const imgData = ctx.getImageData(0, 0, targetW, targetH);
+    const px = imgData.data;
+
+    let hasAlpha = false;
+    for (let i = 3; i < px.length; i += 4) {
+      if (px[i] < 250) {
+        hasAlpha = true;
+        break;
+      }
+    }
+
+    const color = parseHexColor(hexColor);
+    for (let i = 0; i < px.length; i += 4) {
+      const strength = hasAlpha
+        ? px[i + 3]
+        : Math.round(0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]);
+      if (strength >= 16) {
+        px[i] = color.r;
+        px[i + 1] = color.g;
+        px[i + 2] = color.b;
+        px[i + 3] = 255;
+      } else {
+        px[i + 3] = 0;
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return tmp;
+  }
+
+  async function processHydrationQueue(requests: LayerHydrationRequest[]) {
+    if (!stage || requests.length === 0) return;
+    syncKonvaLayers();
+
+    for (const req of requests) {
+      const kLayer = konvaLayers.get(req.layerId);
+      if (!kLayer) continue;
+
+      let img: HTMLImageElement;
+      try {
+        img = await loadImageEl(req.url);
+      } catch (err) {
+        console.warn("Failed to hydrate layer image:", req.layerId, err);
+        continue;
+      }
+
+      if (!stage || konvaLayers.get(req.layerId) !== kLayer) continue;
+      if (req.replace) {
+        kLayer.destroyChildren();
+      }
+
+      const imageSource: HTMLImageElement | HTMLCanvasElement = req.tintAsMaskColor
+        ? convertMaskImageToTintedCanvas(
+            img,
+            req.tintAsMaskColor,
+            canvas.canvasWidth,
+            canvas.canvasHeight,
+          )
+        : img;
+
+      const kImage = new Konva.Image({
+        image: imageSource,
+        x: 0,
+        y: 0,
+        width: canvas.canvasWidth,
+        height: canvas.canvasHeight,
+        listening: false,
+      });
+      kLayer.add(kImage);
+      kLayer.batchDraw();
+      scheduleThumbRefresh(req.layerId);
+    }
+
+    refreshCropBoxOverlay();
+  }
+
+  async function processDuplicateQueue(requests: LayerDuplicateRequest[]) {
+    if (!stage || requests.length === 0) return;
+    syncKonvaLayers();
+
+    for (const req of requests) {
+      const sourceCanvas = getLayerCanvas(req.sourceId);
+      const targetLayer = konvaLayers.get(req.targetId);
+      if (!sourceCanvas || !targetLayer) continue;
+
+      targetLayer.destroyChildren();
+      targetLayer.add(
+        new Konva.Image({
+          image: sourceCanvas,
+          x: 0,
+          y: 0,
+          width: canvas.canvasWidth,
+          height: canvas.canvasHeight,
+          listening: false,
+        }),
+      );
+      targetLayer.batchDraw();
+      scheduleThumbRefresh(req.targetId);
+    }
+
+    refreshCropBoxOverlay();
+  }
+
+  async function processMergeQueue(requests: LayerMergeRequest[]) {
+    if (!stage || requests.length === 0) return;
+    syncKonvaLayers();
+
+    for (const req of requests) {
+      const sourceMeta = canvas.layers.find((l) => l.id === req.sourceId);
+      const targetMeta = canvas.layers.find((l) => l.id === req.targetId);
+      const sourceCanvas = getLayerCanvas(req.sourceId);
+      const targetCanvas = getLayerCanvas(req.targetId);
+      const targetKLayer = konvaLayers.get(req.targetId);
+
+      if (!sourceMeta || !targetMeta || !sourceCanvas || !targetCanvas || !targetKLayer) {
+        continue;
+      }
+
+      const merged = document.createElement("canvas");
+      merged.width = canvas.canvasWidth;
+      merged.height = canvas.canvasHeight;
+      const ctx = merged.getContext("2d")!;
+      ctx.drawImage(targetCanvas, 0, 0);
+      ctx.globalAlpha = sourceMeta.opacity;
+      ctx.globalCompositeOperation =
+        (sourceMeta.rasterSettings?.blendMode as GlobalCompositeOperation) ?? "source-over";
+      ctx.drawImage(sourceCanvas, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+
+      targetKLayer.destroyChildren();
+      targetKLayer.add(
+        new Konva.Image({
+          image: merged,
+          x: 0,
+          y: 0,
+          width: canvas.canvasWidth,
+          height: canvas.canvasHeight,
+          listening: false,
+        }),
+      );
+      targetKLayer.batchDraw();
+      scheduleThumbRefresh(req.targetId);
+      canvas.removeLayer(req.sourceId);
+    }
+  }
+
   async function restoreMaskFromSnapshot(url: string) {
     if (!stage) return;
     const maskMeta = canvas.layers.find((l) => l.type === "mask");
@@ -676,7 +850,6 @@
       return;
     }
 
-    // The layer may have been rebuilt again while the image loaded; bail if so.
     if (!stage || konvaLayers.get(maskMeta.id) !== kLayer) return;
 
     kLayer.destroyChildren();
@@ -691,13 +864,121 @@
     kLayer.add(kImage);
     kLayer.batchDraw();
     scheduleThumbRefresh(maskMeta.id);
+    refreshCropBoxOverlay();
+  }
+
+  function refreshCropBoxOverlay() {
+    const active = canvas.activeLayer;
+    if (!stage || !active || (active.type !== "mask" && active.type !== "region")) {
+      activeCropPlan = null;
+      renderCropBoxGroup();
+      return;
+    }
+
+    const inpaintArea =
+      active.type === "mask"
+        ? (active.maskSettings?.inpaintArea ?? "whole")
+        : (active.regionSettings?.inpaintArea ?? "only_masked");
+
+    if (inpaintArea !== "only_masked") {
+      activeCropPlan = null;
+      renderCropBoxGroup();
+      return;
+    }
+
+    const layerCanvas = getLayerCanvas(active.id);
+    if (!layerCanvas) {
+      activeCropPlan = null;
+      renderCropBoxGroup();
+      return;
+    }
+
+    const rawAlpha = extractAlphaFromCanvas(layerCanvas, 8);
+    const grow = active.type === "mask" ? (active.maskSettings?.growMaskBy ?? 6) : generation.growMaskBy;
+    const dilated = dilateAlphaMask(rawAlpha, canvas.canvasWidth, canvas.canvasHeight, grow);
+    const bounds = computeMaskBoundsFromAlpha(dilated, canvas.canvasWidth, canvas.canvasHeight, 8);
+    if (!bounds) {
+      activeCropPlan = null;
+      renderCropBoxGroup();
+      return;
+    }
+
+    const padding =
+      active.type === "mask"
+        ? (active.maskSettings?.onlyMaskedPadding ?? 32)
+        : (active.regionSettings?.onlyMaskedPadding ?? 32);
+    const targetSize =
+      active.type === "mask"
+        ? (active.maskSettings?.cropTargetSize ?? 1024)
+        : (active.regionSettings?.cropTargetSize ?? 1024);
+
+    activeCropPlan = planMaskedCrop(bounds, canvas.canvasWidth, canvas.canvasHeight, {
+      padding,
+      targetSize,
+      align: 16,
+      minCropSize: 64,
+    });
+    renderCropBoxGroup();
+  }
+
+  function renderCropBoxGroup() {
+    if (!cropBoxGroup || !uiLayer) return;
+    cropBoxGroup.destroyChildren();
+    if (!activeCropPlan || !activeCropPlan.isCropped) {
+      uiLayer.batchDraw();
+      return;
+    }
+
+    const { zoom, panX, panY } = canvas.viewport;
+    const sx = activeCropPlan.cropX * zoom + panX;
+    const sy = activeCropPlan.cropY * zoom + panY;
+    const sw = activeCropPlan.cropW * zoom;
+    const sh = activeCropPlan.cropH * zoom;
+
+    cropBoxGroup.add(
+      new Konva.Rect({
+        x: sx,
+        y: sy,
+        width: sw,
+        height: sh,
+        stroke: "#38bdf8",
+        strokeWidth: 1.5,
+        dash: [6, 4],
+        listening: false,
+      }),
+    );
+
+    const badgeText = `${activeCropPlan.cropW}×${activeCropPlan.cropH} → ${activeCropPlan.targetW}×${activeCropPlan.targetH}`;
+    const label = new Konva.Label({
+      x: sx,
+      y: Math.max(4, sy - 20),
+      listening: false,
+    });
+    label.add(
+      new Konva.Tag({
+        fill: "rgba(15, 23, 42, 0.88)",
+        stroke: "#38bdf8",
+        strokeWidth: 1,
+        cornerRadius: 4,
+      }),
+    );
+    label.add(
+      new Konva.Text({
+        text: badgeText,
+        fontSize: 11,
+        fontFamily: "ui-monospace, monospace",
+        padding: 3,
+        fill: "#bae6fd",
+      }),
+    );
+    cropBoxGroup.add(label);
+    uiLayer.batchDraw();
   }
 
   // Drawing handlers
   function handlePointerDown(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
     const evt = e.evt as MouseEvent;
 
-    // Middle mouse → pan
     if (evt.button === 1) {
       isPanning = true;
       lastPointerPos = stage!.getPointerPosition();
@@ -705,7 +986,6 @@
       return;
     }
 
-    // SAM3 Magic Select: Left-click = positive (+), Right-click or Alt+click = negative (-)
     if (canvas.activeTool === "sam3" && (evt.button === 0 || evt.button === 2)) {
       e.evt.preventDefault();
       const pos = getCanvasPos(e);
@@ -715,7 +995,6 @@
       return;
     }
 
-    // Right click → ignore (context menu)
     const isTemporaryInpaintErase = evt.button === 2 && isInpaintingMode();
     if (evt.button === 2 && !isTemporaryInpaintErase) return;
     if (isTemporaryInpaintErase) e.evt.preventDefault();
@@ -735,30 +1014,15 @@
       if (!target) return;
       const { layer, kLayer } = target;
 
-      // Painting more mask over a previewed result brings the mask back on screen.
-      if (layer.type === "mask") canvas.markMaskEdited();
-
-      // Snapshot for undo before drawing
+      if (layer.type === "mask" || layer.type === "region") canvas.markMaskEdited();
       canvasHistory.snapshot(layer.id);
 
       isDrawing = true;
       activeStrokeTool = tool;
 
-      const inpaintMaskMode = isInpaintMaskMode();
-
-      const color = tool === "eraser"
-        ? "#000000"
-        : inpaintMaskMode
-          ? canvas.maskOverlayColor
-          : layer.type === "mask"
-          ? canvas.maskOverlayColor
-          : canvas.foregroundColor;
-
-      const drawOpacity = tool === "eraser"
-        ? 1
-        : inpaintMaskMode
-          ? Math.min(canvas.brushSettings.opacity, 0.45)
-          : canvas.brushSettings.opacity;
+      const style = getDrawStyleForLayer(layer);
+      const color = tool === "eraser" ? "#000000" : style.color;
+      const drawOpacity = tool === "eraser" ? 1 : style.opacity;
 
       currentLine = new Konva.Line({
         stroke: color,
@@ -781,29 +1045,20 @@
       if (!target) return;
       const { layer } = target;
 
-      if (layer.type === "mask") canvas.markMaskEdited();
-
-      // Snapshot for undo before rect fill
+      if (layer.type === "mask" || layer.type === "region") canvas.markMaskEdited();
       canvasHistory.snapshot(layer.id);
 
       isDrawingRect = true;
       rectStartPos = pos;
 
-      const inpaintMaskMode = isInpaintMaskMode();
-
-      // Create preview rect on UI layer
-      const color = inpaintMaskMode
-        ? canvas.maskOverlayColor
-        : layer.type === "mask"
-          ? canvas.maskOverlayColor
-          : canvas.foregroundColor;
+      const style = getDrawStyleForLayer(layer);
       rectPreview = new Konva.Rect({
         x: pos.x,
         y: pos.y,
         width: 0,
         height: 0,
-        fill: color,
-        opacity: inpaintMaskMode ? 0.35 : 0.4,
+        fill: style.color,
+        opacity: layer.type === "mask" || layer.type === "region" ? 0.35 : 0.4,
         listening: false,
       });
       uiLayer?.add(rectPreview);
@@ -818,26 +1073,17 @@
       if (!target) return;
       const { layer } = target;
 
-      if (layer.type === "mask") canvas.markMaskEdited();
-
-      // Snapshot for undo before committing the lasso fill.
+      if (layer.type === "mask" || layer.type === "region") canvas.markMaskEdited();
       canvasHistory.snapshot(layer.id);
 
       isLasso = true;
       lassoPoints = [pos.x, pos.y];
 
-      const inpaintMaskMode = isInpaintMaskMode();
-      const color = inpaintMaskMode
-        ? canvas.maskOverlayColor
-        : layer.type === "mask"
-          ? canvas.maskOverlayColor
-          : canvas.foregroundColor;
-
-      // Preview lives on the unscaled UI layer, so points are in screen space.
+      const style = getDrawStyleForLayer(layer);
       const { zoom, panX, panY } = canvas.viewport;
       lassoPreviewLine = new Konva.Line({
         points: [pos.x * zoom + panX, pos.y * zoom + panY],
-        stroke: color,
+        stroke: style.color,
         strokeWidth: 1.5,
         dash: [4, 4],
         closed: false,
@@ -873,31 +1119,24 @@
     const pointerPos = stage.getPointerPosition();
     if (!pointerPos) return;
 
-    // Update canvas cursor position
     const canvasPos = getCanvasPos(e);
     canvas.cursorPos = canvasPos;
 
-    // Update brush cursor
     if (brushCursor && canvasPos) {
       const tool = activeStrokeTool ?? canvas.activeTool;
       const showCursor = tool === "brush" || tool === "eraser";
       brushCursor.visible(showCursor);
       if (showCursor) {
-        brushCursor.x(canvasPos.x);
-        brushCursor.y(canvasPos.y);
-        brushCursor.radius(canvas.brushSettings.size / 2);
-        brushCursor.stroke(tool === "eraser" ? "#ffffff" : canvas.foregroundColor);
-        // Position brush cursor in screen space within UI layer
         const { zoom, panX, panY } = canvas.viewport;
         brushCursor.x(canvasPos.x * zoom + panX);
         brushCursor.y(canvasPos.y * zoom + panY);
         brushCursor.radius((canvas.brushSettings.size * zoom) / 2);
+        brushCursor.stroke(tool === "eraser" ? "#ffffff" : canvas.foregroundColor);
         brushCursor.strokeWidth(1.5);
         uiLayer?.batchDraw();
       }
     }
 
-    // Panning
     if (isPanning && lastPointerPos) {
       const dx = pointerPos.x - lastPointerPos.x;
       const dy = pointerPos.y - lastPointerPos.y;
@@ -911,20 +1150,15 @@
       return;
     }
 
-    // Drawing
     if (isDrawing && currentLine) {
       const pos = getCanvasPos(e);
       if (!pos) return;
 
       const points = currentLine.points();
       currentLine.points([...points, pos.x, pos.y]);
-      // Redraw the layer the stroke actually lives on. In inpaint-mask mode the
-      // line is added to the mask layer, not the active layer, so redrawing the
-      // active layer here would leave the in-progress stroke invisible.
       currentLine.getLayer()?.batchDraw();
     }
 
-    // Rectangle preview
     if (isDrawingRect && rectPreview && rectStartPos) {
       const pos = getCanvasPos(e);
       if (!pos) return;
@@ -934,7 +1168,6 @@
       const w = Math.abs(pos.x - rectStartPos.x);
       const h = Math.abs(pos.y - rectStartPos.y);
 
-      // Position in screen space for UI layer
       const { zoom, panX, panY } = canvas.viewport;
       rectPreview.x(x * zoom + panX);
       rectPreview.y(y * zoom + panY);
@@ -958,7 +1191,6 @@
       getActiveKonvaLayer()?.batchDraw();
     }
 
-    // Lasso preview (append screen-space point to the dashed outline)
     if (isLasso && lassoPreviewLine) {
       const pos = getCanvasPos(e);
       if (!pos) return;
@@ -981,28 +1213,28 @@
       lastPointerPos = null;
       return;
     }
-    
+
     if (tooltipVisible) {
       tooltipVisible = false;
     }
 
     let shouldAutoCommitMask = false;
+    let needsCropRefresh = false;
 
     if (isDrawing) {
-      // Capture the layer the stroke lives on before clearing currentLine.
       const strokeLayerId = currentLine?.getLayer()?.id();
       isDrawing = false;
       currentLine = null;
       activeStrokeTool = null;
       shouldAutoCommitMask = true;
+      needsCropRefresh = true;
       if (strokeLayerId) scheduleThumbRefresh(strokeLayerId);
     }
-    
+
     if (isDrawingRect && rectStartPos) {
       isDrawingRect = false;
       const pos = getCanvasPos(e);
       if (pos) {
-        // Create final rect on the active Konva layer
         const target = getDrawingTargetLayer();
         if (target) {
           const { layer, kLayer } = target;
@@ -1012,30 +1244,25 @@
           const h = Math.abs(pos.y - rectStartPos.y);
 
           if (w > 1 && h > 1) {
-            const inpaintMaskMode = isInpaintMaskMode();
-
-            const color = inpaintMaskMode
-              ? canvas.maskOverlayColor
-              : layer.type === "mask"
-                ? canvas.maskOverlayColor
-                : canvas.foregroundColor;
+            const style = getDrawStyleForLayer(layer);
             const rect = new Konva.Rect({
-              x, y, width: w, height: h,
-              fill: color,
-              opacity: inpaintMaskMode
-                ? Math.min(canvas.brushSettings.opacity, 0.45)
-                : canvas.brushSettings.opacity,
+              x,
+              y,
+              width: w,
+              height: h,
+              fill: style.color,
+              opacity: style.opacity,
               listening: false,
             });
             kLayer.add(rect);
             kLayer.batchDraw();
             shouldAutoCommitMask = true;
+            needsCropRefresh = true;
             scheduleThumbRefresh(layer.id);
           }
         }
       }
 
-      // Remove preview from UI layer
       if (rectPreview) {
         rectPreview.destroy();
         rectPreview = null;
@@ -1049,24 +1276,18 @@
       const target = getDrawingTargetLayer();
       if (target && lassoPoints.length >= 6) {
         const { layer, kLayer } = target;
-        const inpaintMaskMode = isInpaintMaskMode();
-        const color = inpaintMaskMode
-          ? canvas.maskOverlayColor
-          : layer.type === "mask"
-            ? canvas.maskOverlayColor
-            : canvas.foregroundColor;
+        const style = getDrawStyleForLayer(layer);
         const shape = new Konva.Line({
           points: [...lassoPoints],
           closed: true,
-          fill: color,
-          opacity: inpaintMaskMode
-            ? Math.min(canvas.brushSettings.opacity, 0.45)
-            : canvas.brushSettings.opacity,
+          fill: style.color,
+          opacity: style.opacity,
           listening: false,
         });
         kLayer.add(shape);
         kLayer.batchDraw();
         shouldAutoCommitMask = true;
+        needsCropRefresh = true;
         scheduleThumbRefresh(layer.id);
       }
       lassoPoints = [];
@@ -1082,6 +1303,12 @@
       moveStartPos = null;
       moveNodeStarts = [];
       canvas.endMove();
+      needsCropRefresh = true;
+      if (canvas.activeLayerId) scheduleThumbRefresh(canvas.activeLayerId);
+    }
+
+    if (needsCropRefresh) {
+      refreshCropBoxOverlay();
     }
 
     if (shouldAutoCommitMask) {
@@ -1163,10 +1390,7 @@
   function sampleColor(pos: { x: number; y: number }) {
     if (!stage) return;
 
-    // Composite all visible layers
-    const compositeCanvas = stage.toCanvas({
-      pixelRatio: 1,
-    });
+    const compositeCanvas = stage.toCanvas({ pixelRatio: 1 });
     const ctx = compositeCanvas.getContext("2d")!;
     const { zoom, panX, panY } = canvas.viewport;
     const screenX = pos.x * zoom + panX;
@@ -1179,9 +1403,7 @@
     }
   }
 
-  // Space bar pan support
   function handleKeyDown(e: KeyboardEvent) {
-    // Escape cancels an in-progress lasso even if the pointer left the stage.
     if (e.code === "Escape" && isLasso) {
       isLasso = false;
       lassoPoints = [];
@@ -1203,7 +1425,6 @@
       e.preventDefault();
     }
 
-    // Hold Alt for a quick eyedropper; release restores the previous tool.
     if (
       e.altKey &&
       !isAltEyedropper &&
@@ -1236,27 +1457,22 @@
 
   // Reactive effects
   $effect(() => {
-    // Re-sync Konva layers when canvas layers change
     void canvas.layers;
     syncKonvaLayers();
     applyViewport();
 
-    // Re-hydrate a preserved inpaint mask onto the freshly-rebuilt mask layer
-    // (set by the store on a base swap or an inpaint-base undo).
     const restoreUrl = canvas.pendingMaskRestoreUrl;
     if (restoreUrl) {
       canvas.pendingMaskRestoreUrl = null;
       void restoreMaskFromSnapshot(restoreUrl);
     }
 
-    // Generate an initial thumbnail for any layer we haven't captured yet.
     for (const layer of canvas.layers) {
       if (!thumbInitialized.has(layer.id)) {
         thumbInitialized.add(layer.id);
         scheduleThumbRefresh(layer.id);
       }
     }
-    // Forget removed layers so a re-added id regenerates and drop pending RAFs.
     for (const id of [...thumbInitialized]) {
       if (!canvas.layers.find((l) => l.id === id)) {
         thumbInitialized.delete(id);
@@ -1269,12 +1485,42 @@
     }
   });
 
+  $effect(() => {
+    const hydrations = canvas.consumeLayerHydrations();
+    if (hydrations.length > 0) {
+      void processHydrationQueue(hydrations);
+    }
+  });
+
+  $effect(() => {
+    const dupes = canvas.consumeLayerDuplicates();
+    if (dupes.length > 0) {
+      void processDuplicateQueue(dupes);
+    }
+  });
+
+  $effect(() => {
+    const merges = canvas.consumeLayerMerges();
+    if (merges.length > 0) {
+      void processMergeQueue(merges);
+    }
+  });
+
+  $effect(() => {
+    void canvas.activeLayerId;
+    const active = canvas.activeLayer;
+    void active?.maskSettings?.inpaintArea;
+    void active?.maskSettings?.onlyMaskedPadding;
+    void active?.maskSettings?.cropTargetSize;
+    void active?.maskSettings?.growMaskBy;
+    void active?.regionSettings?.inpaintArea;
+    void active?.regionSettings?.onlyMaskedPadding;
+    void active?.regionSettings?.cropTargetSize;
+    refreshCropBoxOverlay();
+  });
+
   let historyDims = { w: 0, h: 0 };
   $effect(() => {
-    // Keep undo/redo snapshot dimensions in sync with the canvas. When the
-    // canvas is resized (e.g. a new image is loaded) existing snapshots no
-    // longer match the new dimensions, so discard them rather than restoring
-    // stretched or clipped pixels.
     const w = canvas.canvasWidth;
     const h = canvas.canvasHeight;
     if (w === historyDims.w && h === historyDims.h) return;
@@ -1285,13 +1531,11 @@
   });
 
   $effect(() => {
-    // Re-apply viewport when it changes (coalesced to one frame)
     void canvas.viewport;
     scheduleViewportApply();
   });
 
   $effect(() => {
-    // Redraw checkerboard when toggle changes
     void canvas.showCheckerboard;
     if (bgLayer) {
       if (canvas.showCheckerboard) {
@@ -1304,20 +1548,16 @@
   });
 
   $effect(() => {
-    void canvas.effectiveReferenceImage;
-    updateReferenceImage(canvas.effectiveReferenceImage);
+    const previewUrl = !canvas.compareOriginal ? canvas.pendingResultPreviewUrl : null;
+    updatePendingResultImage(previewUrl);
   });
 
   $effect(() => {
-    // Toggle mask-layer visibility when the pending-result hide state changes.
-    // Only the Konva node's visibility is touched, never the layer model's
-    // `visible`, so the panel toggle and mask export (which reads the model) are
-    // unaffected.
     const hide = hideInpaintMask;
     void canvas.layers;
     if (!stage) return;
     for (const layer of canvas.layers) {
-      if (layer.type !== "mask") continue;
+      if (layer.type !== "mask" && layer.type !== "region") continue;
       const kLayer = konvaLayers.get(layer.id);
       if (!kLayer) continue;
       kLayer.visible(layer.visible && !hide);
@@ -1374,7 +1614,7 @@
       }
       sam3OverlayLayer.batchDraw();
     } catch {
-      // Ignore transient decode failures when mask updates rapidly
+      // Ignore transient decode failures
     }
   }
 
@@ -1434,46 +1674,35 @@
   });
 
   function getSam3SourceCanvas(): HTMLCanvasElement | null {
-    if (!stage) return null;
-    const offscreen = document.createElement("canvas");
-    offscreen.width = canvas.canvasWidth;
-    offscreen.height = canvas.canvasHeight;
-    const ctx = offscreen.getContext("2d");
-    if (!ctx) return null;
-
-    if (refImageNode) {
-      const img = refImageNode.image();
-      if (img) {
-        ctx.drawImage(
-          img,
-          refImageNode.x(),
-          refImageNode.y(),
-          refImageNode.width(),
-          refImageNode.height(),
-        );
-      }
-    }
-
-    const raster = getRasterComposite();
-    if (raster) {
-      ctx.drawImage(raster, 0, 0);
-    }
-
-    return offscreen;
+    return getRasterComposite();
   }
 
   async function applySam3MaskCanvas(alphaCanvas: HTMLCanvasElement) {
-    const target = getMaskTargetLayer();
-    if (!target) return;
-    const { layer, kLayer } = target;
-    canvas.markMaskEdited();
-    canvasHistory.snapshot(layer.id);
+    const active = canvas.activeLayer;
+    let targetLayer =
+      active && (active.type === "mask" || active.type === "region") && !active.locked
+        ? active
+        : canvas.layers.find((l) => l.type === "mask" && !l.locked) ?? null;
 
-    const tinted = tintAlphaMaskCanvas(
-      alphaCanvas,
-      canvas.maskOverlayColor,
-      isInpaintMaskMode() ? Math.min(canvas.brushSettings.opacity, 0.45) : 0.45,
-    );
+    if (!targetLayer) {
+      const id = canvas.addLayer("mask");
+      syncKonvaLayers();
+      targetLayer = canvas.layers.find((l) => l.id === id) ?? null;
+    }
+    if (!targetLayer) return;
+
+    const kLayer = konvaLayers.get(targetLayer.id);
+    if (!kLayer) return;
+
+    canvas.markMaskEdited();
+    canvasHistory.snapshot(targetLayer.id);
+
+    const tintColor =
+      targetLayer.type === "region"
+        ? (targetLayer.regionSettings?.color ?? "#f59e0b")
+        : (targetLayer.maskSettings?.color ?? canvas.maskOverlayColor);
+
+    const tinted = tintAlphaMaskCanvas(alphaCanvas, tintColor, 1);
     const kImage = new Konva.Image({
       image: tinted,
       x: 0,
@@ -1484,11 +1713,46 @@
     });
     kLayer.add(kImage);
     kLayer.batchDraw();
-    scheduleThumbRefresh(layer.id);
+    scheduleThumbRefresh(targetLayer.id);
+    refreshCropBoxOverlay();
     await autoCommitMaskIfNeeded();
   }
 
   // Public API for export
+  export function getLayerCanvas(layerId: string): HTMLCanvasElement | null {
+    if (!stage) return null;
+    const kLayer = konvaLayers.get(layerId);
+    if (!kLayer) return null;
+
+    const origScale = kLayer.scaleX();
+    const origX = kLayer.x();
+    const origY = kLayer.y();
+    const origOpacity = kLayer.opacity();
+    const origVisible = kLayer.visible();
+
+    kLayer.scaleX(1);
+    kLayer.scaleY(1);
+    kLayer.x(0);
+    kLayer.y(0);
+    kLayer.opacity(1);
+    kLayer.visible(true);
+
+    try {
+      return kLayer.toCanvas({
+        pixelRatio: 1,
+        width: canvas.canvasWidth,
+        height: canvas.canvasHeight,
+      });
+    } finally {
+      kLayer.scaleX(origScale);
+      kLayer.scaleY(origScale);
+      kLayer.x(origX);
+      kLayer.y(origY);
+      kLayer.opacity(origOpacity);
+      kLayer.visible(origVisible);
+    }
+  }
+
   export function getRasterComposite(): HTMLCanvasElement | null {
     if (!stage) return null;
 
@@ -1502,33 +1766,15 @@
       .sort((a, b) => a.order - b.order);
 
     for (const layer of sorted) {
-      const kLayer = konvaLayers.get(layer.id);
-      if (!kLayer) continue;
-
-      // Reset layer transform temporarily for export
-      const origScale = kLayer.scaleX();
-      const origX = kLayer.x();
-      const origY = kLayer.y();
-      kLayer.scaleX(1);
-      kLayer.scaleY(1);
-      kLayer.x(0);
-      kLayer.y(0);
-
-      const layerCanvas = kLayer.toCanvas({
-        pixelRatio: 1,
-        width: canvas.canvasWidth,
-        height: canvas.canvasHeight,
-      });
+      const layerCanvas = getLayerCanvas(layer.id);
+      if (!layerCanvas) continue;
 
       ctx.globalAlpha = layer.opacity;
+      ctx.globalCompositeOperation =
+        (layer.rasterSettings?.blendMode as GlobalCompositeOperation) ?? "source-over";
       ctx.drawImage(layerCanvas, 0, 0);
       ctx.globalAlpha = 1;
-
-      // Restore transform
-      kLayer.scaleX(origScale);
-      kLayer.scaleY(origScale);
-      kLayer.x(origX);
-      kLayer.y(origY);
+      ctx.globalCompositeOperation = "source-over";
     }
 
     return offscreen;
@@ -1537,7 +1783,9 @@
   export function getMaskCanvas(): HTMLCanvasElement | null {
     if (!stage) return null;
 
-    const maskLayers = canvas.layers.filter((l) => l.type === "mask" && l.visible);
+    const maskLayers = canvas.layers.filter(
+      (l) => l.type === "mask" && l.visible && (l.maskSettings?.enabled ?? true),
+    );
     if (maskLayers.length === 0) return null;
 
     const offscreen = document.createElement("canvas");
@@ -1546,41 +1794,14 @@
     const ctx = offscreen.getContext("2d")!;
 
     for (const layer of maskLayers) {
-      const kLayer = konvaLayers.get(layer.id);
-      if (!kLayer) continue;
-
-      const origScale = kLayer.scaleX();
-      const origX = kLayer.x();
-      const origY = kLayer.y();
-      // The mask node may be visually hidden while a result is previewed; Konva
-      // renders nothing for an invisible node, so force it visible for the capture
-      // and restore afterwards (no on-screen redraw happens in between).
-      const origVisible = kLayer.visible();
-      kLayer.scaleX(1);
-      kLayer.scaleY(1);
-      kLayer.x(0);
-      kLayer.y(0);
-      kLayer.visible(true);
-
-      const layerCanvas = kLayer.toCanvas({
-        pixelRatio: 1,
-        width: canvas.canvasWidth,
-        height: canvas.canvasHeight,
-      });
-
+      const layerCanvas = getLayerCanvas(layer.id);
+      if (!layerCanvas) continue;
       ctx.drawImage(layerCanvas, 0, 0);
-
-      kLayer.scaleX(origScale);
-      kLayer.scaleY(origScale);
-      kLayer.x(origX);
-      kLayer.y(origY);
-      kLayer.visible(origVisible);
     }
 
     return offscreen;
   }
 
-  // Get cursor style based on active tool
   function getCursorClass(): string {
     const tool = canvas.activeTool;
     if (isPanning || tool === "view") return "cursor-grab";
@@ -1598,7 +1819,10 @@
   bind:this={containerEl}
 >
   {#if tooltipVisible}
-    <div class="fixed" style="left: {tooltipPos.x}px; top: {tooltipPos.y}px; z-index: 100; pointer-events: none;">
+    <div
+      class="fixed pointer-events-none"
+      style="left: {tooltipPos.x}px; top: {tooltipPos.y}px; z-index: 100;"
+    >
       <ColorTooltip color={tooltipColor} />
     </div>
   {/if}

@@ -16,6 +16,8 @@ import {
   MAX_INPUT_PIXELS_INPAINT,
   normalizeGenerationInputBytes,
 } from "./editImagePreparation.js";
+import { fitKrea2EditSize } from "./krea2Edit.js";
+import { findFamily, registeredSampling } from "./architectures.js";
 import { formatTabTargetLabel, targetModeForTab } from "./sendToTab.js";
 import { fileToNovelAiBase64 } from "./novelaiImage.js";
 import {
@@ -620,6 +622,82 @@ export async function sendImageBytesToEditMode(
     return true;
   } catch (e) {
     console.error(`Failed to load editor image into ${mode}:`, e);
+    gallery.showToast(locale.t("gallery.toast.failed_load"), "error");
+    return false;
+  }
+}
+
+/** Upload PNG bytes into an Image Edit reference slot and switch to `image_edit` mode. */
+export async function sendImageBytesToImageEdit(
+  bytes: number[],
+  filename: string,
+  slot?: number,
+): Promise<boolean> {
+  try {
+    const normalized = await normalizeGenerationInputBytes(
+      bytes,
+      pngFilename(filename, "edit_ref.png"),
+      1536 * 1536,
+    );
+    const response = await uploadImageBytes(
+      normalized.bytes,
+      normalized.filename,
+      generation.isNovelAi || generation.isComfyPartner,
+    );
+    const maxSlots = generation.editReferenceSlotCount;
+    let targetSlot = typeof slot === "number" ? slot : -1;
+    if (targetSlot < 0 || targetSlot >= maxSlots) {
+      const emptyIdx = generation.editReferenceImages
+        .slice(0, maxSlots)
+        .findIndex((entry) => !entry || entry.trim() === "");
+      targetSlot = emptyIdx >= 0 ? emptyIdx : 0;
+    }
+
+    generation.setEditReference(targetSlot, response.name, normalized.previewUrl);
+    generation.mode = "image_edit";
+    canvas.isCanvasMode = false;
+
+    if (targetSlot === 0 && !generation.resolutionLocked && normalized.width > 0 && normalized.height > 0) {
+      const found = findFamily(generation.modelFamily);
+      const sampling = registeredSampling(generation.modelFamily, "image_edit");
+      if (found && sampling) {
+        const step = Math.max(8, found.arch.resolution_multiple || 16);
+        const maxPixels = sampling.width * sampling.height;
+        const scale = Math.min(1, Math.sqrt(maxPixels / (normalized.width * normalized.height)));
+        const snap = (v: number) => Math.max(step, Math.round((v * scale) / step) * step);
+        generation.width = snap(normalized.width);
+        generation.height = snap(normalized.height);
+      } else if (generation.isKrea2) {
+        const size = fitKrea2EditSize(normalized.width, normalized.height);
+        generation.width = size.width;
+        generation.height = size.height;
+      } else {
+        const snap16 = (v: number) => Math.max(16, Math.round(v / 16) * 16);
+        generation.width = snap16(normalized.width);
+        generation.height = snap16(normalized.height);
+      }
+    }
+
+    generation.saveSettings();
+    gallery.showToast(locale.t("gallery.toast.loaded_image_edit"), "success");
+    return true;
+  } catch (e) {
+    console.error("Failed to load image into Image Edit:", e);
+    gallery.showToast(locale.t("gallery.toast.failed_load"), "error");
+    return false;
+  }
+}
+
+/** Load an OutputImage into Image Edit mode. */
+export async function sendOutputImageToImageEdit(
+  image: OutputImage,
+  slot?: number,
+): Promise<boolean> {
+  try {
+    const source = await loadOutputImageForGenerationInput(image, "edit_ref.png");
+    return await sendImageBytesToImageEdit(source.bytes, source.filename, slot);
+  } catch (e) {
+    console.error("Failed to load output image into Image Edit:", e);
     gallery.showToast(locale.t("gallery.toast.failed_load"), "error");
     return false;
   }

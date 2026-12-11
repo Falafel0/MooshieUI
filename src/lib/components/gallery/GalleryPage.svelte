@@ -30,6 +30,7 @@
   } from "../../stores/naiImageEnhance.svelte.js";
   import { lazyThumbnail } from "../../utils/lazyThumbnail.js";
   import {
+    sendOutputImageToImageEdit,
     uploadOutputImageForGenerationInput,
     useOutputImageAsControl,
   } from "../../utils/galleryActions.js";
@@ -1798,6 +1799,7 @@
                     {#if !isVideoImage(image)}
                       <button class="px-2 py-1 text-[11px] rounded bg-[#FFCC00] hover:bg-[#FFDD4D] text-black font-semibold" onclick={() => img2imgImage(image)}>{locale.t("gallery.i2i")}</button>
                       <button class="px-2 py-1 text-[11px] rounded bg-[#FFCC00] hover:bg-[#FFDD4D] text-black font-semibold" onclick={() => inpaintImage(image)}>{locale.t("gallery.inpaint")}</button>
+                      <button class="px-2 py-1 text-[11px] rounded bg-neutral-800 hover:bg-neutral-700 text-amber-300 font-medium" onclick={() => void sendOutputImageToImageEdit(image).then((ok) => { if (ok) onSwitchToGenerate?.(); })}>{locale.t("gallery.send_to_image_edit")}</button>
                       {#if !generation.isNovelAi && !generation.isComfyPartner}
                         <button class="px-2 py-1 text-[11px] rounded bg-neutral-800 hover:bg-neutral-700 text-indigo-300 font-medium" onclick={() => void useAsControlImage(image)}>{locale.t("gallery.use_as_control")}</button>
                       {/if}

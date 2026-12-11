@@ -60,6 +60,7 @@ export interface GenerateBlockerContext {
   architectureFiles?: Record<string, string>;
   inputImage?: string | null;
   editReferenceImages?: (string | null)[];
+  editReferenceSlotCount?: number;
   isCanvasMode?: boolean;
   isPaused?: boolean;
   pausedEditArmed?: boolean;
@@ -87,7 +88,9 @@ function findFamilySpec(
 
 function hasAnyInputImage(ctx: GenerateBlockerContext): boolean {
   if (ctx.mode === "image_edit") {
-    return Boolean(ctx.editReferenceImages?.some((img) => !!img && img.trim() !== ""));
+    const slots = ctx.editReferenceImages ?? [];
+    const limit = ctx.editReferenceSlotCount ?? slots.length;
+    return slots.slice(0, limit).some((img) => !!img && img.trim() !== "");
   }
   if (ctx.mode === "img2img" || ctx.mode === "inpainting" || ctx.mode === "outpainting") {
     if (ctx.isCanvasMode || ctx.isPaused || ctx.pausedEditArmed) {

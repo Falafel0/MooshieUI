@@ -18,7 +18,7 @@ pub fn build(params: &GenerationParams, seed: i64) -> WorkflowResult {
     let vae_source = ml.vae_source;
 
     // Positive conditioning (with optional timestep scheduling)
-    let (pos_source, nid) = build_scheduled_conditioning_for_arch(
+    let (mut pos_source, nid) = build_scheduled_conditioning_for_arch(
         &mut workflow,
         next_id,
         &clip_source,
@@ -29,7 +29,7 @@ pub fn build(params: &GenerationParams, seed: i64) -> WorkflowResult {
     next_id = nid;
 
     // Negative conditioning (with optional timestep scheduling)
-    let (neg_source, nid) = build_scheduled_conditioning_for_arch(
+    let (mut neg_source, nid) = build_scheduled_conditioning_for_arch(
         &mut workflow,
         next_id,
         &clip_source,
@@ -105,61 +105,85 @@ pub fn build(params: &GenerationParams, seed: i64) -> WorkflowResult {
         load_mask_id
     };
 
-    // Encode source image to latent space.
-    let encode_id = next_id.to_string();
-    workflow.insert(
-        encode_id.clone(),
-        json!({
-            "class_type": "VAEEncode",
-            "inputs": {
-                "pixels": [resize_id, 0],
-                "vae": [vae_source.0.clone(), vae_source.1]
-            }
-        }),
-    );
-    next_id += 1;
+    let (masked_latent_id, latent_port, use_inpaint_cond) =
+        if super::outpainting::uses_inpaint_model_conditioning(params) {
+            let inpaint_cond_id = next_id.to_string();
+            workflow.insert(
+                inpaint_cond_id.clone(),
+                json!({
+                    "class_type": "InpaintModelConditioning",
+                    "inputs": {
+                        "positive": [pos_source.0.clone(), pos_source.1],
+                        "negative": [neg_source.0.clone(), neg_source.1],
+                        "vae": [vae_source.0.clone(), vae_source.1],
+                        "pixels": [resize_id, 0],
+                        "mask": [mask_source, 0],
+                        "noise_mask": true
+                    }
+                }),
+            );
+            next_id += 1;
+            pos_source = (inpaint_cond_id.clone(), 0);
+            neg_source = (inpaint_cond_id.clone(), 1);
+            (inpaint_cond_id, 2u32, true)
+        } else {
+            // Encode source image to latent space.
+            let encode_id = next_id.to_string();
+            workflow.insert(
+                encode_id.clone(),
+                json!({
+                    "class_type": "VAEEncode",
+                    "inputs": {
+                        "pixels": [resize_id, 0],
+                        "vae": [vae_source.0.clone(), vae_source.1]
+                    }
+                }),
+            );
+            next_id += 1;
 
-    // Apply noise mask so only masked areas get denoised/re-sampled.
-    let masked_latent_id = next_id.to_string();
-    workflow.insert(
-        masked_latent_id.clone(),
-        json!({
-            "class_type": "SetLatentNoiseMask",
-            "inputs": {
-                "samples": [encode_id, 0],
-                "mask": [mask_source, 0]
-            }
-        }),
-    );
-    next_id += 1;
+            // Apply noise mask so only masked areas get denoised/re-sampled.
+            let masked_latent_id = next_id.to_string();
+            workflow.insert(
+                masked_latent_id.clone(),
+                json!({
+                    "class_type": "SetLatentNoiseMask",
+                    "inputs": {
+                        "samples": [encode_id, 0],
+                        "mask": [mask_source, 0]
+                    }
+                }),
+            );
+            next_id += 1;
+            (masked_latent_id, 0u32, false)
+        };
 
     // VAEEncode yields one latent per input image, so a batch has to be
     // repeated explicitly or batch_size is silently ignored. RepeatLatentBatch
     // carries the noise mask along with the samples.
-    let latent_source = if params.batch_size > 1 {
+    let latent_source: (String, u32) = if params.batch_size > 1 {
         let repeat_id = next_id.to_string();
         workflow.insert(
             repeat_id.clone(),
             json!({
                 "class_type": "RepeatLatentBatch",
                 "inputs": {
-                    "samples": [masked_latent_id, 0],
+                    "samples": [masked_latent_id, latent_port],
                     "amount": params.batch_size
                 }
             }),
         );
         next_id += 1;
-        repeat_id
+        (repeat_id, 0)
     } else {
-        masked_latent_id
+        (masked_latent_id, latent_port)
     };
 
     let sampler_name_lc = params.sampler_name.to_lowercase();
     let is_cfgpp_sampler = sampler_name_lc.contains("cfg_pp");
     let is_vpred_or_anima = is_vpred_model(params) || params.model_architecture == "anima";
 
-    let use_differential_diffusion =
-        params.differential_diffusion || (is_vpred_or_anima && !is_cfgpp_sampler);
+    let use_differential_diffusion = !use_inpaint_cond
+        && (params.differential_diffusion || (is_vpred_or_anima && !is_cfgpp_sampler));
 
     let mut sampler_model_source = model_source.clone();
     if use_differential_diffusion {
@@ -187,7 +211,7 @@ pub fn build(params: &GenerationParams, seed: i64) -> WorkflowResult {
                 "model": [sampler_model_source.0.clone(), sampler_model_source.1],
                 "positive": [pos_source.0.clone(), pos_source.1],
                 "negative": [neg_source.0.clone(), neg_source.1],
-                "latent_image": [latent_source, 0],
+                "latent_image": [latent_source.0, latent_source.1],
                 "seed": seed,
                 "steps": params.steps,
                 "cfg": params.cfg,
@@ -256,5 +280,28 @@ mod tests {
             "SetLatentNoiseMask"
         );
         assert!(nodes(&workflow, "RepeatLatentBatch").is_empty());
+    }
+
+    #[test]
+    fn flux_and_inpaint_checkpoints_use_inpaint_model_conditioning() {
+        for (arch, ckpt) in [
+            ("flux1d", "flux1-dev.safetensors"),
+            ("sdxl", "sdxl-inpaint.safetensors"),
+        ] {
+            let mut p = params("inpainting", arch);
+            p.checkpoint = ckpt.to_string();
+            let workflow = build(&p);
+
+            let inpaint_cond = single(&workflow, "InpaintModelConditioning");
+            assert_eq!(inpaint_cond["inputs"]["noise_mask"], serde_json::json!(true));
+            assert!(nodes(&workflow, "SetLatentNoiseMask").is_empty());
+            assert!(nodes(&workflow, "DifferentialDiffusion").is_empty());
+
+            let sampler = single(&workflow, "KSampler");
+            assert_eq!(
+                linked(&workflow, &sampler["inputs"]["latent_image"])["class_type"],
+                "InpaintModelConditioning"
+            );
+        }
     }
 }

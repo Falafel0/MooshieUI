@@ -60,7 +60,11 @@
     hasSam3Checkpoint,
     tintAlphaMaskCanvas,
   } from "../../utils/sam3.js";
-  import { sendImageBytesToEditMode, useImageBytesAsControl } from "../../utils/galleryActions.js";
+  import {
+    sendImageBytesToEditMode,
+    sendImageBytesToImageEdit,
+    useImageBytesAsControl,
+  } from "../../utils/galleryActions.js";
   import InfoTip from "../ui/InfoTip.svelte";
   import {
     ADJUSTMENT_KEYS,
@@ -2306,7 +2310,7 @@
     imageEditor.close();
   }
 
-  async function sendEditorTo(target: "controlnet" | "img2img" | "inpainting") {
+  async function sendEditorTo(target: "controlnet" | "img2img" | "inpainting" | "image_edit") {
     if (busy || stroke || layers.length === 0) return;
     sendOpen = false;
     saving = true;
@@ -2317,7 +2321,9 @@
       const ok =
         target === "controlnet"
           ? await useImageBytesAsControl(bytes, name)
-          : await sendImageBytesToEditMode(bytes, name, target);
+          : target === "image_edit"
+            ? await sendImageBytesToImageEdit(bytes, name)
+            : await sendImageBytesToEditMode(bytes, name, target);
       if (ok) {
         imageEditor.close();
         onSwitchToGenerate?.();
@@ -2609,6 +2615,13 @@
                 onclick={() => sendEditorTo("inpainting")}
               >
                 {locale.t("editor.send_to_inpaint")}
+              </button>
+              <button
+                type="button"
+                class="w-full px-3 py-1.5 text-left text-amber-300 hover:bg-neutral-800 transition-colors"
+                onclick={() => sendEditorTo("image_edit")}
+              >
+                {locale.t("editor.send_to_image_edit")}
               </button>
               {#if !generation.isNovelAi && !generation.isComfyPartner}
                 <button

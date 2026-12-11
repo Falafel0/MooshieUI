@@ -44,6 +44,7 @@
   import {
     addOutputImageAsPreciseReference,
     loadOutputImageForGenerationInput,
+    sendImageBytesToImageEdit,
     sendImageToTab,
     uploadOutputImageForGenerationInput,
   } from "../../utils/galleryActions.js";
@@ -728,6 +729,24 @@
     }
   }
 
+  function applyImportedMaskToCanvasLayer(previewUrl: string) {
+    canvas.setPersistedMaskPreview(null);
+    const active = canvas.activeLayer;
+    let target =
+      active && active.type === "mask" && !active.locked
+        ? active
+        : canvas.layers.find((l) => l.type === "mask" && !l.locked) ?? null;
+    if (!target) {
+      const id = canvas.addLayer("mask");
+      target = canvas.layers.find((l) => l.id === id) ?? null;
+    }
+    if (!target) return;
+    canvas.importImageToLayer(target.id, previewUrl, {
+      replace: true,
+      tintAsMaskColor: target.maskSettings?.color ?? canvas.maskOverlayColor,
+    });
+  }
+
   async function browseMask() {
     let selected: string | null = null;
     if (isTauri) {
@@ -749,7 +768,7 @@
         const blob = new Blob([buf], { type: "image/png" });
         if (maskPreviewUrl) URL.revokeObjectURL(maskPreviewUrl);
         maskPreviewUrl = URL.createObjectURL(blob);
-        canvas.setPersistedMaskPreview(maskPreviewUrl);
+        applyImportedMaskToCanvasLayer(maskPreviewUrl);
         const response = await uploadImageBytes(Array.from(new Uint8Array(buf)), file.name, generation.isNovelAi || generation.isComfyPartner);
         generation.maskImage = response.name;
       } catch (e) { console.error("Failed to upload mask:", e); } finally { uploading = false; }
@@ -764,7 +783,7 @@
       const blob = new Blob([bytes], { type: "image/png" });
       if (maskPreviewUrl) URL.revokeObjectURL(maskPreviewUrl);
       maskPreviewUrl = URL.createObjectURL(blob);
-      canvas.setPersistedMaskPreview(maskPreviewUrl);
+      applyImportedMaskToCanvasLayer(maskPreviewUrl);
 
       const response = await uploadImage(selected, generation.isNovelAi || generation.isComfyPartner);
       generation.maskImage = response.name;
@@ -813,7 +832,7 @@
       const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
       if (maskPreviewUrl) URL.revokeObjectURL(maskPreviewUrl);
       maskPreviewUrl = URL.createObjectURL(blob);
-      canvas.setPersistedMaskPreview(maskPreviewUrl);
+      applyImportedMaskToCanvasLayer(maskPreviewUrl);
 
       const response = await uploadImageBytes(bytes, file.name || "dropped_mask.png", generation.isNovelAi || generation.isComfyPartner);
       generation.maskImage = response.name;
@@ -855,7 +874,7 @@
       const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
       if (maskPreviewUrl) URL.revokeObjectURL(maskPreviewUrl);
       maskPreviewUrl = URL.createObjectURL(blob);
-      canvas.setPersistedMaskPreview(maskPreviewUrl);
+      applyImportedMaskToCanvasLayer(maskPreviewUrl);
 
       const response = await uploadImageBytes(bytes, "pasted_mask.png", generation.isNovelAi || generation.isComfyPartner);
       generation.maskImage = response.name;
@@ -1608,6 +1627,18 @@
     // Only act on the transition so a manual toggle within inpainting isn't overridden.
     if (isInpainting && prevInpaintMode !== true) {
       canvas.isCanvasMode = true;
+      if (
+        generation.inputImage &&
+        resolvedImagePreviewUrl &&
+        !canvas.baseLayer?.rasterSettings?.imageUrl
+      ) {
+        canvas.ensureBaseLayerFromCurrentInput(
+          resolvedImagePreviewUrl,
+          generation.width,
+          generation.height,
+          generation.inputImage,
+        );
+      }
     } else if (!isInpainting && canvas.isCanvasMode) {
       canvas.isCanvasMode = false;
     }
@@ -1819,7 +1850,7 @@
       const blob = new Blob([bytes], { type: "image/png" });
       if (maskPreviewUrl) URL.revokeObjectURL(maskPreviewUrl);
       maskPreviewUrl = URL.createObjectURL(blob);
-      canvas.setPersistedMaskPreview(maskPreviewUrl);
+      applyImportedMaskToCanvasLayer(maskPreviewUrl);
       const response = await uploadImage(path, generation.isNovelAi || generation.isComfyPartner);
       generation.maskImage = response.name;
     } catch (e) {
@@ -1869,6 +1900,19 @@
         e.preventDefault();
         e.stopPropagation();
         await handleImagePaste(getClipboardImageFile(e));
+        return;
+      }
+
+      if (generation.mode === "image_edit") {
+        e.preventDefault();
+        e.stopPropagation();
+        const clipFile = getClipboardImageFile(e);
+        const bytes = clipFile
+          ? Array.from(new Uint8Array(await clipFile.arrayBuffer()))
+          : await readClipboardImageSafe();
+        if (bytes && bytes.length > 0) {
+          await sendImageBytesToImageEdit(bytes, clipFile?.name || "pasted_reference.png");
+        }
         return;
       }
 
@@ -2309,27 +2353,6 @@
       {@render sectionHeader("inpaintLayers", layersSectionOpen, () => (layersSectionOpen = !layersSectionOpen))}
       {#if layersSectionOpen}
         <div class="px-3 pb-3 pt-0.5 space-y-2">
-          <div class="grid grid-cols-2 gap-1">
-            <button
-              onclick={() => canvas.setInpaintDrawMode("mask")}
-              class="px-2 py-1 text-[10px] rounded border transition-colors {canvas.inpaintDrawMode === 'mask'
-                ? 'border-indigo-500 text-indigo-300 bg-indigo-500/10'
-                : 'border-neutral-700 text-neutral-400 hover:border-neutral-500 hover:text-neutral-200'}"
-              title={locale.t('canvas.inpaint_mask_mode')}
-            >
-              {locale.t('generation.inpaint.inpaint_mask')}
-            </button>
-            <button
-              onclick={() => canvas.setInpaintDrawMode("regular")}
-              class="px-2 py-1 text-[10px] rounded border transition-colors {canvas.inpaintDrawMode === 'regular'
-                ? 'border-indigo-500 text-indigo-300 bg-indigo-500/10'
-                : 'border-neutral-700 text-neutral-400 hover:border-neutral-500 hover:text-neutral-200'}"
-              title={locale.t('canvas.regular_inpaint_mode')}
-            >
-              {locale.t('generation.inpaint.regular_inpaint')}
-            </button>
-          </div>
-
           {#if canvas.isCanvasMode}
             <LayerPanel />
           {:else}

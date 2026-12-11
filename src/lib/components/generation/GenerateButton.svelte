@@ -39,6 +39,24 @@
   import { hasOutpaintPadding } from "../../utils/outpaintCanvas.js";
   import { runRegionalInpaintChain } from "../../utils/regionalInpaintChain.js";
   import {
+    runCanvasInpaintChain,
+    type ActiveControlNetLayerInput,
+  } from "../../utils/canvasInpaintChain.js";
+  import {
+    planCanvasInpaintSteps,
+    type MaskStepInput,
+    type RegionStepInput,
+  } from "../../utils/canvasInpaintPlan.js";
+  import { extractAlphaFromCanvas } from "../../utils/inpaintCrop.js";
+  import {
+    clearCanvasManagedPrompts,
+    markCanvasManagedPrompt,
+  } from "../../utils/inpaintResultBridge.js";
+  import {
+    defaultMaskSettings,
+    defaultRegionSettings,
+  } from "../../stores/canvas.svelte.js";
+  import {
     suppressRegionalChainGallerySave,
     clearAllRegionalChainGallerySuppress,
   } from "../../utils/regionalChainGallery.js";
@@ -64,7 +82,11 @@
   } from "../../utils/generateBlockers.js";
 
   interface Props {
-    canvasEditorRef?: { getRasterComposite: () => HTMLCanvasElement | null; getMaskCanvas: () => HTMLCanvasElement | null };
+    canvasEditorRef?: {
+      getLayerCanvas: (layerId: string) => HTMLCanvasElement | null;
+      getRasterComposite: () => HTMLCanvasElement | null;
+      getMaskCanvas: () => HTMLCanvasElement | null;
+    };
     /** Phone dock: tighter gaps so Generate keeps its width beside the panel buttons. */
     compact?: boolean;
     onOpenPreciseReferences?: () => void;
@@ -76,9 +98,11 @@
   let orderedRunPromptIds = $state<string[]>([]);
   let orderedRunCancelRequested = $state(false);
   let regionalChainCancelRequested = $state(false);
+  let canvasChainCancelRequested = $state(false);
   let submitRunToken = 0;
   let orderedRunToken = 0;
   let regionalChainToken = 0;
+  let canvasChainToken = 0;
   const orderedWildcardRun = $derived(promptPresets.orderedWildcardRun);
   const orderedWildcardRunCount = $derived(compare.active && compare.cellCount > 1 ? 0 : (orderedWildcardRun?.count ?? 0));
   const pendingOrderedRunIds = $derived(orderedRunPromptIds.filter((id) => progress.pendingPrompts.some((prompt) => prompt.promptId === id)));
@@ -202,11 +226,31 @@
     );
   }
 
+  function willRunCanvasInpaint(): boolean {
+    return (
+      generation.mode === "inpainting" &&
+      canvas.isCanvasMode &&
+      !generation.pausedEditArmed
+    );
+  }
+
   function isSequentialGenerateRun(): boolean {
     if (compare.active && compare.cellCount > 1) return true;
     if (orderedWildcardRunCount > 1) return true;
     if (repeatActive && !generation.isPaused) return true;
+    if (willRunCanvasInpaint()) return true;
     return willRunRegionalInpaintChain();
+  }
+
+  function canvasHasNonZeroAlpha(c: HTMLCanvasElement | null): boolean {
+    if (!c) return false;
+    const ctx = c.getContext("2d");
+    if (!ctx) return false;
+    const data = ctx.getImageData(0, 0, c.width, c.height).data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 0) return true;
+    }
+    return false;
   }
 
   /** The upscaler model this generation will load, or null when none will run.
@@ -374,30 +418,111 @@
         return;
       }
 
-      // If canvas mode is active, export canvas content before generating
-      if (canvas.isCanvasMode) {
+      const isCanvasInpaint = willRunCanvasInpaint();
+      let canvasBaseComposite: HTMLCanvasElement | null = null;
+      let canvasMasks: MaskStepInput[] = [];
+      let canvasRegions: RegionStepInput[] = [];
+      let canvasControlNet: ActiveControlNetLayerInput | null = null;
+
+      if (isCanvasInpaint) {
         if (!canvasEditorRef) {
           throw new Error(locale.t("canvas.editor_not_ready"));
         }
-        await canvas.syncToGeneration(
-          () => canvasEditorRef.getRasterComposite(),
-          () => canvasEditorRef.getMaskCanvas()
-        );
-      }
+        canvasBaseComposite = canvasEditorRef.getRasterComposite();
+        if (!canvasHasNonZeroAlpha(canvasBaseComposite)) {
+          errorMsg = locale.t("generation.error_no_image");
+          return;
+        }
 
-      if (generation.mode === "img2img" && !generation.inputImage) {
-        errorMsg = locale.t('generation.error_no_image');
-        return;
-      }
+        const orderedLayers = [...canvas.layers].sort((a, b) => a.order - b.order);
+        for (const layer of orderedLayers) {
+          if (!layer.visible) continue;
+          if (layer.type === "mask") {
+            const ms = layer.maskSettings ?? defaultMaskSettings();
+            if (!ms.enabled) continue;
+            const lc = canvasEditorRef.getLayerCanvas(layer.id);
+            if (!lc) continue;
+            canvasMasks.push({
+              id: layer.id,
+              name: layer.name,
+              alpha: extractAlphaFromCanvas(lc, 8),
+              enabled: true,
+              prompt: ms.prompt,
+              negativePrompt: ms.negativePrompt,
+              useCustomDenoise: ms.useCustomDenoise,
+              denoise: ms.denoise,
+              growMaskBy: ms.growMaskBy,
+              maskBlur: ms.maskBlur,
+              inpaintArea: ms.inpaintArea,
+              onlyMaskedPadding: ms.onlyMaskedPadding,
+              cropTargetSize: ms.cropTargetSize,
+              preserveUnmasked: ms.preserveUnmasked,
+            });
+          } else if (layer.type === "region") {
+            const rs = layer.regionSettings ?? defaultRegionSettings();
+            if (!rs.enabled || !rs.prompt.trim()) continue;
+            const lc = canvasEditorRef.getLayerCanvas(layer.id);
+            if (!lc) continue;
+            canvasRegions.push({
+              id: layer.id,
+              name: layer.name,
+              alpha: extractAlphaFromCanvas(lc, 8),
+              enabled: true,
+              prompt: rs.prompt,
+              negativePrompt: rs.negativePrompt,
+              strength: rs.strength,
+              useCustomDenoise: rs.useCustomDenoise,
+              denoise: rs.denoise,
+              maskBlur: rs.maskBlur,
+              inpaintArea: rs.inpaintArea,
+              onlyMaskedPadding: rs.onlyMaskedPadding,
+              cropTargetSize: rs.cropTargetSize,
+            });
+          } else if (layer.type === "controlnet" && !canvasControlNet) {
+            const cn = layer.controlnetSettings;
+            if (cn?.enabled && cn.controlnetModel) {
+              const lc = canvasEditorRef.getLayerCanvas(layer.id);
+              if (canvasHasNonZeroAlpha(lc) && lc) {
+                canvasControlNet = {
+                  layerId: layer.id,
+                  preset: cn.preset,
+                  controlnetModel: cn.controlnetModel,
+                  preprocessor: cn.preprocessor,
+                  strength: cn.strength,
+                  startPercent: cn.startPercent,
+                  endPercent: cn.endPercent,
+                  canvas: lc,
+                };
+              }
+            }
+          }
+        }
+      } else {
+        // If non-inpaint canvas mode is active, export canvas content before generating
+        if (canvas.isCanvasMode) {
+          if (!canvasEditorRef) {
+            throw new Error(locale.t("canvas.editor_not_ready"));
+          }
+          await canvas.syncToGeneration(
+            () => canvasEditorRef.getRasterComposite(),
+            () => canvasEditorRef.getMaskCanvas()
+          );
+        }
 
-      if (generation.mode === "inpainting") {
-        if (!generation.inputImage) {
+        if (generation.mode === "img2img" && !generation.inputImage) {
           errorMsg = locale.t('generation.error_no_image');
           return;
         }
-        if (!generation.maskImage) {
-          errorMsg = locale.t('generation.error_no_mask');
-          return;
+
+        if (generation.mode === "inpainting") {
+          if (!generation.inputImage) {
+            errorMsg = locale.t('generation.error_no_image');
+            return;
+          }
+          if (!generation.maskImage) {
+            errorMsg = locale.t('generation.error_no_mask');
+            return;
+          }
         }
       }
 
@@ -525,6 +650,7 @@
       // preserving the aspect ratio. Lock resolution means the user chose this
       // size on purpose, so a locked size is generated as is.
       if (
+        !isCanvasInpaint &&
         generation.isAnima &&
         !generation.resolutionLocked &&
         (generation.width < 1024 || generation.height < 1024)
@@ -579,7 +705,94 @@
       );
       generation.saveCurrentPromptToHistory();
 
-      if (useRegionalInpaintChain && configuredRegions > 0) {
+      if (isCanvasInpaint && canvasBaseComposite) {
+        const baseParams = await buildParamsWithActiveRecipes({ outsidePausedRun: true });
+        const plannedSteps = planCanvasInpaintSteps({
+          width: canvas.canvasWidth,
+          height: canvas.canvasHeight,
+          globalPrompt: baseParams.positive_prompt,
+          globalNegativePrompt: baseParams.negative_prompt,
+          globalDenoise: baseParams.denoise,
+          globalGrowMaskBy: generation.growMaskBy,
+          masks: canvasMasks,
+          regions: canvasRegions,
+        });
+        if (plannedSteps.length === 0) {
+          errorMsg = locale.t("generation.error_no_mask");
+          return;
+        }
+
+        const chainToken = ++canvasChainToken;
+        canvasChainCancelRequested = false;
+        clearAllRegionalChainGallerySuppress();
+        clearCanvasManagedPrompts();
+        try {
+          const chainOutput = await runCanvasInpaintChain({
+            width: canvas.canvasWidth,
+            height: canvas.canvasHeight,
+            baseComposite: canvasBaseComposite,
+            steps: plannedSteps,
+            baseParams,
+            isRemoteAuthUpload: generation.isNovelAi || generation.isComfyPartner,
+            isNovelAi: generation.isNovelAi,
+            controlnetLayer: canvasControlNet,
+            callbacks: {
+              submit: async (stepParams, ctx) => {
+                const result = await requestGeneration(stepParams);
+                markCanvasManagedPrompt(result.prompt_id);
+                if (ctx.total > 1 && !ctx.isFinalOutput) {
+                  suppressRegionalChainGallerySave(result.prompt_id);
+                }
+                trackGeneration(stepParams, result);
+                return { promptId: result.prompt_id, seed: result.seed };
+              },
+              onStep: ({ index, total, label }) => {
+                if (total > 1) {
+                  progress.setRegionalChainStatus(
+                    locale.t("canvas.chain_step_status", {
+                      current: String(index + 1),
+                      total: String(total),
+                      label,
+                    }),
+                  );
+                } else {
+                  progress.setRegionalChainStatus(null);
+                }
+              },
+              onWaitingForOutput: () => {
+                if (plannedSteps.length > 1) {
+                  progress.setRegionalChainStatus(
+                    locale.t("generation.regional.inpaint_chain_waiting"),
+                  );
+                }
+              },
+              shouldCancel: () =>
+                canvasChainCancelRequested || chainToken !== canvasChainToken,
+            },
+          });
+
+          canvas.setPendingInpaintResult({
+            fullPreviewUrl: chainOutput.fullPreviewUrl,
+            patchPreviewUrl: chainOutput.patchPreviewUrl,
+            fullUploadedName: null,
+            width: chainOutput.width,
+            height: chainOutput.height,
+            label: chainOutput.label,
+            sourceLayerIds: chainOutput.sourceLayerIds,
+            owned: true,
+          });
+        } catch (chainError) {
+          if (canvasChainCancelRequested || chainToken !== canvasChainToken) {
+            console.log("[canvas] Inpaint chain cancelled");
+          } else {
+            throw chainError;
+          }
+        } finally {
+          progress.setRegionalChainStatus(null);
+          clearAllRegionalChainGallerySuppress();
+          clearCanvasManagedPrompts();
+        }
+      } else if (useRegionalInpaintChain && configuredRegions > 0) {
         const chainToken = ++regionalChainToken;
         regionalChainCancelRequested = false;
         gallery.showToast(locale.t("generation.regional.inpaint_chain_started"), "info");
@@ -795,6 +1008,10 @@
   /** Left-click: skip the current ordered item, otherwise cancel the current generation. */
   async function handleCancelCurrent() {
     if (repeatRunning) stopRepeat();
+    canvasChainCancelRequested = true;
+    canvasChainToken++;
+    regionalChainCancelRequested = true;
+    regionalChainToken++;
     if (pendingOrderedRunIds.length > 0) {
       await handleSkipOrderedPrompt();
       return;
@@ -838,9 +1055,16 @@
     e.preventDefault();
     stopRepeat();
     orderedRunCancelRequested = true;
+    regionalChainCancelRequested = true;
+    canvasChainCancelRequested = true;
     submitRunToken++;
     orderedRunToken++;
+    regionalChainToken++;
+    canvasChainToken++;
     progress.cancelAll();
+    progress.setRegionalChainStatus(null);
+    clearAllRegionalChainGallerySuppress();
+    clearCanvasManagedPrompts();
     orderedRunPromptIds = [];
     compare.clearGridBatch();
     try {
@@ -962,6 +1186,7 @@
       architectureFiles: generation.architectureFiles,
       inputImage: generation.inputImage,
       editReferenceImages: generation.editReferenceImages,
+      editReferenceSlotCount: generation.editReferenceSlotCount,
       isCanvasMode: canvas.isCanvasMode,
       isPaused: generation.isPaused,
       pausedEditArmed: generation.pausedEditArmed,

@@ -23,36 +23,26 @@
       const normalized = prepared.normalized;
       if (!normalized) return;
 
-      const response = await uploadImageBytes(prepared.uploadBytes, prepared.uploadFilename, generation.isNovelAi);
+      const response = await uploadImageBytes(
+        prepared.uploadBytes,
+        prepared.uploadFilename,
+        generation.isNovelAi || generation.isComfyPartner,
+      );
       generation.inputImage = response.name;
       generation.mode = "inpainting";
       progress.setLastOutputForMode("inpainting", null);
       canvas.setInpaintDrawMode("mask");
       canvas.clearMask();
       canvas.clearStaging();
-      if (canvas.hasResettableInpaintSource) {
-        canvas.setPreparedInpaintOverride({
-          previewUrl: normalized.previewUrl,
-          width: normalized.width,
-          height: normalized.height,
-          uploadedInputName: response.name,
-          owned: true,
-        });
-      } else {
-        canvas.setInpaintOriginalSource({
-          previewUrl: normalized.previewUrl,
-          width: normalized.width,
-          height: normalized.height,
-          uploadedInputName: response.name,
-        });
-      }
+      canvas.setInpaintOriginalSource({
+        previewUrl: normalized.previewUrl,
+        width: normalized.width,
+        height: normalized.height,
+        uploadedInputName: response.name,
+      });
       generation.width = normalized.width;
       generation.height = normalized.height;
       canvas.isCanvasMode = true;
-
-      if (canvas.layers.length === 0 || canvas.canvasWidth !== normalized.width || canvas.canvasHeight !== normalized.height) {
-        canvas.initCanvas(normalized.width, normalized.height);
-      }
     } catch (e) {
       console.error("Failed to select edit source:", e);
     } finally {
@@ -61,25 +51,151 @@
   }
 </script>
 
-<div class="border-t border-neutral-800 bg-neutral-900/70 px-3 py-2">
-  <div class="flex items-center gap-2 mb-2">
+<div class="border-t border-neutral-800 bg-neutral-900/70 px-3 py-2 space-y-2">
+  {#if canvas.hasActiveOrDeferredResults}
+    <div class="rounded-lg border border-neutral-800 bg-neutral-950/60 p-2 space-y-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[11px] font-medium text-neutral-300">
+          {locale.t("canvas.result.tray_title")}
+          {#if canvas.deferredResults.length > 0}
+            <span class="ml-1 px-1.5 py-0.2 rounded-full bg-neutral-800 text-[10px] text-neutral-400 tabular-nums">
+              {canvas.deferredResults.length}
+            </span>
+          {/if}
+        </span>
+        {#if canvas.deferredResults.length > 0}
+          <button
+            type="button"
+            onclick={() => canvas.clearDeferredResults()}
+            class="text-[10px] text-neutral-400 hover:text-red-300 transition-colors"
+          >
+            {locale.t("canvas.result.clear_all_deferred")}
+          </button>
+        {/if}
+      </div>
+
+      <div class="flex gap-2 overflow-x-auto pb-0.5">
+        {#if canvas.pendingResult}
+          {@const p = canvas.pendingResult}
+          {@const isSelected = !canvas.previewingDeferredId}
+          <div
+            class="shrink-0 flex items-center gap-1.5 rounded border p-1 transition-colors {isSelected
+              ? 'border-emerald-500/80 bg-emerald-950/20'
+              : 'border-neutral-700 bg-neutral-900/80'}"
+          >
+            <button
+              type="button"
+              onclick={() => canvas.previewDeferredResult(null)}
+              class="w-11 h-11 rounded overflow-hidden border border-neutral-700 shrink-0"
+              title={p.label}
+            >
+              <img src={p.fullPreviewUrl} alt={p.label} class="w-full h-full object-cover" />
+            </button>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <span class="text-[10px] text-emerald-300 font-medium truncate max-w-24">{locale.t("canvas.result.current_badge")}</span>
+              <div class="flex items-center gap-1">
+                {#if p.patchPreviewUrl}
+                  <button
+                    type="button"
+                    onclick={() => canvas.acceptInpaintResult("patch", p.id)}
+                    class="px-1.5 py-0.5 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-[9px] text-emerald-100"
+                    title={locale.t("canvas.result.accept_patch_tip")}
+                  >
+                    {locale.t("canvas.result.patch_short")}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  onclick={() => canvas.acceptInpaintResult("raster", p.id)}
+                  class="px-1.5 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 text-[9px] text-indigo-100"
+                  title={locale.t("canvas.result.accept_raster_tip")}
+                >
+                  {locale.t("canvas.result.raster_short")}
+                </button>
+                <button
+                  type="button"
+                  onclick={() => canvas.deferInpaintResult()}
+                  class="px-1.5 py-0.5 rounded bg-amber-600/25 hover:bg-amber-600/45 text-[9px] text-amber-200"
+                  title={locale.t("canvas.result.defer_tip")}
+                >
+                  {locale.t("canvas.result.defer")}
+                </button>
+                <button
+                  type="button"
+                  onclick={() => canvas.discardPendingResult()}
+                  class="px-1 py-0.5 rounded text-[10px] text-neutral-400 hover:text-red-300"
+                  title={locale.t("canvas.result.clear_tip")}
+                >
+                  &times;
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+
+        {#each canvas.deferredResults as item, idx (item.id)}
+          {@const isPreviewing = canvas.previewingDeferredId === item.id}
+          <div
+            class="shrink-0 flex items-center gap-1.5 rounded border p-1 transition-colors {isPreviewing
+              ? 'border-amber-400 bg-amber-950/25'
+              : 'border-neutral-700 bg-neutral-900/70 hover:border-neutral-500'}"
+          >
+            <button
+              type="button"
+              onclick={() => canvas.previewDeferredResult(item.id)}
+              class="w-11 h-11 rounded overflow-hidden border border-neutral-700 shrink-0"
+              title={item.label}
+            >
+              <img src={item.fullPreviewUrl} alt={item.label} class="w-full h-full object-cover" />
+            </button>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <span class="text-[10px] text-neutral-300 truncate max-w-24">
+                #{idx + 1} · {item.label}
+              </span>
+              <div class="flex items-center gap-1">
+                {#if item.patchPreviewUrl}
+                  <button
+                    type="button"
+                    onclick={() => canvas.acceptInpaintResult("patch", item.id)}
+                    class="px-1.5 py-0.5 rounded bg-emerald-600/30 hover:bg-emerald-600/50 text-[9px] text-emerald-100"
+                    title={locale.t("canvas.result.accept_patch_tip")}
+                  >
+                    {locale.t("canvas.result.patch_short")}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  onclick={() => canvas.acceptInpaintResult("raster", item.id)}
+                  class="px-1.5 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 text-[9px] text-indigo-100"
+                  title={locale.t("canvas.result.accept_raster_tip")}
+                >
+                  {locale.t("canvas.result.raster_short")}
+                </button>
+                <button
+                  type="button"
+                  onclick={() => canvas.removeDeferredResult(item.id)}
+                  class="px-1 py-0.5 rounded text-[10px] text-neutral-400 hover:text-red-300"
+                  title={locale.t("common.remove")}
+                >
+                  &times;
+                </button>
+              </div>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  <div class="flex items-center gap-2">
     {#if generation.mode === "inpainting" ? canvas.hasResettableInpaintSource : canvas.currentPreparedInputImage}
       <img
         src={generation.mode === "inpainting" ? canvas.resettableInpaintPreviewImage : canvas.currentPreparedInputImage}
         alt={locale.t("canvas.staged_alt")}
-        class="w-10 h-10 rounded border border-neutral-700 object-cover"
+        class="w-9 h-9 rounded border border-neutral-700 object-cover"
       />
       <span class="text-[11px] text-neutral-400">{locale.t('generation.image.staged_active')}</span>
       <div class="ml-auto flex items-center gap-1">
-        {#if canvas.canApplyInpaintResult}
-          <button
-            onclick={() => canvas.applyInpaintResult()}
-            class="text-[11px] px-2 py-1 rounded border border-emerald-600 bg-emerald-600/20 text-emerald-200 hover:border-emerald-400 hover:bg-emerald-600/30 hover:text-emerald-100"
-            title={locale.t('canvas.apply_inpaint_title')}
-          >
-            {locale.t('canvas.accept')}
-          </button>
-        {/if}
         {#if canvas.canUndoInpaintBase}
           <button
             onclick={() => canvas.undoInpaintBase()}
@@ -108,7 +224,7 @@
     {:else}
       {#each editSessionImages as image}
         <button
-          class="shrink-0 w-14 h-14 rounded border overflow-hidden transition-colors {selectingFilename === image.filename
+          class="shrink-0 w-12 h-12 rounded border overflow-hidden transition-colors {selectingFilename === image.filename
             ? 'border-indigo-400'
             : 'border-neutral-700 hover:border-indigo-500'}"
           onclick={() => void selectEditSource(image)}

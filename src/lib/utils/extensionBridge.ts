@@ -174,15 +174,12 @@ export async function dispatchExtensionImageTarget(
         normalized.filename,
         generation.isNovelAi || generation.isComfyPartner,
       );
-      URL.revokeObjectURL(normalized.previewUrl);
       const slotCount = Math.max(1, generation.editReferenceSlotCount);
       const freeSlot = generation.editReferenceImages
         .slice(0, slotCount)
         .findIndex((entry) => !entry);
       const targetSlot = freeSlot >= 0 ? freeSlot : 0;
-      generation.editReferenceImages = generation.editReferenceImages.map((entry, idx) =>
-        idx === targetSlot ? uploaded.name : entry,
-      );
+      generation.setEditReference(targetSlot, uploaded.name, normalized.previewUrl);
       generation.mode = "image_edit";
       generation.saveSettings();
       callbacks.navigate("generate");

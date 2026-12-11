@@ -285,3 +285,17 @@ test("evaluateGenerateBlockers detects turbo/lightning LoRA with high CFG and su
   );
   assert.equal(disabledLora.warnings.length, 0);
 });
+
+test("evaluateGenerateBlockers respects editReferenceSlotCount in image_edit mode", () => {
+  const staleExtraSlot = evaluateGenerateBlockers(
+    baseCtx({
+      mode: "image_edit",
+      editReferenceImages: [null, "stale_slot_2.png"],
+      editReferenceSlotCount: 1,
+    }),
+  );
+  assert.deepEqual(
+    staleExtraSlot.blockers.map((b) => b.id),
+    ["missing_input_image"],
+  );
+});

@@ -21,6 +21,8 @@
     uploadImageUrlForGenerationInput,
     imageUrlToPngBytes,
     addOutputImageAsPreciseReference,
+    sendImageBytesToImageEdit,
+    sendOutputImageToImageEdit,
     sendImageToTab,
     useOutputImageAsControl,
     useImageUrlAsControl,
@@ -300,7 +302,7 @@
       const normalized = await normalizeGenerationInputBytes(rawBytes, fallbackFilename, MAX_INPUT_PIXELS_INPAINT);
 
       // Upload normalised bytes and wire everything up.
-      const upload = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi);
+      const upload = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
       generation.inputImage = upload.name;
       generation.width = normalized.width;
       generation.height = normalized.height;
@@ -631,6 +633,19 @@
       { label: locale.t("gallery.send_to_img2img"), action: () => void sendToImg2img() },
       { label: locale.t("gallery.send_to_inpaint"), action: () => void sendToInpaint() },
       { label: locale.t("gallery.send_to_outpaint"), action: () => void sendToOutpaint() },
+      ...((savedImage || fallbackUrl)
+        ? [
+            {
+              label: locale.t("gallery.send_to_image_edit"),
+              action: () =>
+                void (savedImage
+                  ? sendOutputImageToImageEdit(savedImage)
+                  : imageUrlToPngBytes(fallbackUrl!).then((bytes) =>
+                      sendImageBytesToImageEdit(bytes, `edit_ref_${Date.now()}.png`),
+                    )),
+            },
+          ]
+        : []),
       ...(!generation.isNovelAi && !generation.isComfyPartner && (savedImage || fallbackUrl)
         ? [
             {

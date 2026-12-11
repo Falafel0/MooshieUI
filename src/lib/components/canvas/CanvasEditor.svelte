@@ -34,7 +34,6 @@
   );
 
   onMount(() => {
-    // Initialize canvas with generation dimensions if not already set
     if (canvas.layers.length === 0) {
       canvas.initCanvas(generation.width, generation.height);
     }
@@ -84,21 +83,16 @@
 
   $effect(() => {
     if (!canvas.isCanvasMode) return;
-
-    const width = generation.width;
-    const height = generation.height;
-
     if (canvas.layers.length === 0) {
-      canvas.initCanvas(width, height);
-      return;
-    }
-
-    if (canvas.canvasWidth !== width || canvas.canvasHeight !== height) {
-      canvas.initCanvas(width, height);
+      canvas.initCanvas(generation.width, generation.height);
     }
   });
 
   // Expose export functions for generation integration
+  export function getLayerCanvas(layerId: string): HTMLCanvasElement | null {
+    return stageRef?.getLayerCanvas(layerId) ?? null;
+  }
+
   export function getRasterComposite(): HTMLCanvasElement | null {
     return stageRef?.getRasterComposite() ?? null;
   }
@@ -233,7 +227,7 @@
         <div class="absolute right-4 top-4 w-full max-w-md rounded-xl border border-neutral-700/80 bg-neutral-950/88 shadow-2xl backdrop-blur-sm overflow-hidden">
           <div class="px-4 py-3 border-b border-neutral-800 flex items-center justify-between gap-3">
             <div class="text-sm font-medium text-neutral-100">{locale.t('canvas.inpainting_preview')}</div>
-            <div class="text-xs text-neutral-400 text-right">{progress.phaseLabel || locale.t("progress.generating")}</div>
+            <div class="text-xs text-neutral-400 text-right">{progress.regionalChainStatus || progress.phaseLabel || locale.t("progress.generating")}</div>
           </div>
 
           <div class="p-3">
@@ -269,15 +263,69 @@
     {/if}
 
     {#if canvas.canApplyInpaintResult && !progress.isGenerating}
+      {@const preview = canvas.activePreviewResult}
       <div class="absolute inset-x-0 bottom-4 z-20 flex justify-center px-4 pointer-events-none">
-        <div class="pointer-events-auto flex items-center gap-3 rounded-full border border-neutral-700/80 bg-neutral-950/90 py-1.5 pl-4 pr-1.5 shadow-2xl backdrop-blur-sm">
-          <span class="text-xs text-neutral-300">{locale.t('canvas.inpaint_result_ready')}</span>
+        <div class="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-full border border-neutral-700/80 bg-neutral-950/92 py-1.5 pl-3.5 pr-2 shadow-2xl backdrop-blur-sm">
+          <span class="text-xs text-neutral-300 max-w-44 truncate mr-1" title={preview?.label}>
+            {canvas.previewingDeferredId
+              ? locale.t("canvas.result.previewing_deferred")
+              : (preview?.label || locale.t('canvas.inpaint_result_ready'))}
+          </span>
+
           <button
-            onclick={() => canvas.applyInpaintResult()}
-            class="text-xs font-medium px-4 py-1.5 rounded-full border border-emerald-500 bg-emerald-600/25 text-emerald-100 hover:border-emerald-400 hover:bg-emerald-600/40"
-            title={locale.t('canvas.apply_inpaint_title')}
+            type="button"
+            onclick={() => canvas.toggleCompareOriginal()}
+            class="text-[11px] px-2.5 py-1 rounded-full border transition-colors {canvas.compareOriginal
+              ? 'border-sky-500 bg-sky-500/20 text-sky-200'
+              : 'border-neutral-700 text-neutral-300 hover:border-neutral-500'}"
+            title={locale.t("canvas.result.compare_tip")}
           >
-            {locale.t('canvas.accept')}
+            {locale.t("canvas.result.compare")}
+          </button>
+
+          {#if preview?.patchPreviewUrl}
+            <button
+              type="button"
+              onclick={() => canvas.acceptInpaintResult("patch")}
+              class="text-[11px] font-medium px-3 py-1 rounded-full border border-emerald-500 bg-emerald-600/25 text-emerald-100 hover:border-emerald-400 hover:bg-emerald-600/40 transition-colors"
+              title={locale.t("canvas.result.accept_patch_tip")}
+            >
+              {locale.t("canvas.result.accept_patch")}
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            onclick={() => canvas.acceptInpaintResult("raster")}
+            class="text-[11px] font-medium px-3 py-1 rounded-full border border-indigo-500 bg-indigo-600/25 text-indigo-100 hover:border-indigo-400 hover:bg-indigo-600/40 transition-colors"
+            title={locale.t("canvas.result.accept_raster_tip")}
+          >
+            {locale.t("canvas.result.accept_raster")}
+          </button>
+
+          {#if !canvas.previewingDeferredId && canvas.pendingResult}
+            <button
+              type="button"
+              onclick={() => canvas.deferInpaintResult()}
+              class="text-[11px] px-2.5 py-1 rounded-full border border-amber-600/70 bg-amber-600/15 text-amber-200 hover:border-amber-400 hover:bg-amber-600/30 transition-colors"
+              title={locale.t("canvas.result.defer_tip")}
+            >
+              {locale.t("canvas.result.defer")}
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            onclick={() =>
+              canvas.previewingDeferredId
+                ? canvas.previewDeferredResult(null)
+                : canvas.discardPendingResult()}
+            class="text-[11px] px-2.5 py-1 rounded-full border border-neutral-700 text-neutral-300 hover:border-red-500 hover:text-red-300 transition-colors"
+            title={locale.t("canvas.result.clear_tip")}
+          >
+            {canvas.previewingDeferredId
+              ? locale.t("canvas.result.close_preview")
+              : locale.t("canvas.result.clear")}
           </button>
         </div>
       </div>
