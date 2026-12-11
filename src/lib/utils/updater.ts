@@ -12,8 +12,11 @@ export {
   type AutoUpdateMode,
 } from "./autoUpdate.js";
 
+/** True in fork builds where the upstream auto-updater must stay disabled. */
+export const APP_UPDATER_DISABLED = true;
+
 /** GitHub releases page, offered when the in-app updater can't reach GitHub. */
-export const RELEASES_PAGE_URL = "https://github.com/Mooshieblob1/MooshieUI/releases/latest";
+export const RELEASES_PAGE_URL = "https://github.com/Falafel0/MooshieUI/releases";
 
 /** Waits between update check attempts. One entry per retry. */
 const RETRY_DELAYS_MS = [2000, 5000];
@@ -27,6 +30,7 @@ const RETRY_DELAYS_MS = [2000, 5000];
  * though the file is fine a moment later.
  */
 export async function checkForAppUpdate(): Promise<Update | null> {
+  if (APP_UPDATER_DISABLED) return null;
   const { check } = await import("@tauri-apps/plugin-updater");
   let lastError: unknown;
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {

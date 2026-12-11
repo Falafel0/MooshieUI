@@ -34,7 +34,7 @@
   import InfoTip from "../ui/InfoTip.svelte";
   import { keyEnv, isEnvRef, toStoredKey } from "../../stores/keyEnv.svelte.js";
   import { ipcInvoke, ipcListen, isTauri, isBrowserMode, authHeaders, clearAuthToken, responseErrorText } from "../../utils/ipc.js";
-  import { checkForAppUpdate, isUpdateServerUnreachable, packageManagerUpdateCommand, RELEASES_PAGE_URL, type AutoUpdateMode } from "../../utils/updater.js";
+  import { APP_UPDATER_DISABLED, checkForAppUpdate, isUpdateServerUnreachable, packageManagerUpdateCommand, RELEASES_PAGE_URL, type AutoUpdateMode } from "../../utils/updater.js";
   import { updaterPrefs } from "../../stores/updaterPrefs.svelte.js";
   import { requestOsNotificationPermission } from "../../utils/osNotify.js";
   import { playFinishChime } from "../../utils/finishChime.js";
@@ -1378,6 +1378,10 @@
   }
 
   async function checkForUpdates() {
+    if (APP_UPDATER_DISABLED) {
+      updateState = "up-to-date";
+      return;
+    }
     updateState = "checking";
     updateError = "";
     try {
@@ -5962,6 +5966,7 @@
               </div>
             </details>
 
+            {#if !APP_UPDATER_DISABLED}
             <div class="space-y-2">
               {#if updateState === "idle"}
                 <button
@@ -6094,6 +6099,7 @@
                   <option value="auto">{locale.t('settings.about.auto_update_auto')}</option>
                 </select>
               </div>
+            {/if}
             {/if}
 
             <!-- Troubleshooting -->

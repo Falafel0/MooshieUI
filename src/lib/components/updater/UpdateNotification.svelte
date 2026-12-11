@@ -7,6 +7,7 @@
   import { progress } from "../../stores/progress.svelte.js";
   import { updaterPrefs } from "../../stores/updaterPrefs.svelte.js";
   import {
+    APP_UPDATER_DISABLED,
     checkForAppUpdate,
     isGenerationIdle,
     packageManagerUpdateCommand,
@@ -73,6 +74,7 @@
   // The role may resolve after mount, so we use $effect to react to canSeeUpdate.
   let serverCheckDone = false;
   $effect(() => {
+    if (APP_UPDATER_DISABLED) return;
     if (isBrowserMode && canSeeUpdate && !serverCheckDone) {
       serverCheckDone = true;
       checkServerUpdate();
@@ -81,6 +83,7 @@
 
   // React to auto-update mode changes and generation idle transitions on desktop.
   $effect(() => {
+    if (APP_UPDATER_DISABLED) return;
     const mode = updaterPrefs.autoUpdateMode;
     const idle = isIdle;
     const installed = updaterPrefs.installedVersion;
@@ -151,6 +154,7 @@
   }
 
   onMount(async () => {
+    if (APP_UPDATER_DISABLED) return;
     // Check if a previous update didn't apply correctly (desktop only)
     const pending = localStorage.getItem("mooshieui_pending_update");
     if (pending) {

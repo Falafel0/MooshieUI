@@ -1743,79 +1743,20 @@ async fn check_update_handler(
     }
 
     let current = env!("CARGO_PKG_VERSION");
-    let url = "https://api.github.com/repos/Mooshieblob1/MooshieUI/releases/latest";
-
-    let resp = state
-        .app
-        .http_client
-        .get(url)
-        .header("User-Agent", format!("MooshieUI/{}", current))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await;
-
-    match resp {
-        Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
-            Ok(release) => {
-                let tag = release["tag_name"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_start_matches('v');
-                let update_available = version_newer_than(tag, current);
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "update_available": update_available,
-                        "latest_version": tag,
-                        "current_version": current,
-                    })),
-                )
-                    .into_response()
-            }
-            Err(e) => {
-                log::warn!("Failed to parse GitHub release response: {}", e);
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "update_available": false,
-                        "latest_version": current,
-                        "current_version": current,
-                        "error": "Failed to parse release info",
-                    })),
-                )
-                    .into_response()
-            }
-        },
-        Ok(r) => {
-            log::warn!("GitHub release check returned HTTP {}", r.status());
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "update_available": false,
-                    "latest_version": current,
-                    "current_version": current,
-                    "error": format!("GitHub API returned {}", r.status()),
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            log::warn!("Failed to check for updates: {}", e);
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "update_available": false,
-                    "latest_version": current,
-                    "current_version": current,
-                    "error": "Network error checking for updates",
-                })),
-            )
-                .into_response()
-        }
-    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "update_available": false,
+            "latest_version": current,
+            "current_version": current,
+            "disabled": true,
+        })),
+    )
+        .into_response()
 }
 
 /// Compare two semver-like version strings. Returns true if `latest` > `current`.
+#[allow(dead_code)]
 fn version_newer_than(latest: &str, current: &str) -> bool {
     let parse =
         |s: &str| -> Vec<u32> { s.split('.').filter_map(|p| p.parse::<u32>().ok()).collect() };
