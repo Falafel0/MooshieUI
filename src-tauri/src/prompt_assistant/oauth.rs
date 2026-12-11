@@ -82,7 +82,7 @@ pub async fn connect_openrouter(client: &reqwest::Client) -> Result<String, AppE
     )
     .map_err(|e| AppError::LlmError(format!("Could not build the sign-in URL: {e}")))?;
 
-    open::that(auth_url.as_str())
+    crate::comfyui::process::open_external(auth_url.as_str())
         .map_err(|e| AppError::LlmError(format!("Could not open the browser: {e}")))?;
 
     let code = tokio::time::timeout(
@@ -546,9 +546,9 @@ async fn nous_attempt(
             description: Some(format!("not an https URL on {NOUS_DOMAIN}")),
         });
     }
-    open::that(auth_url.as_str()).map_err(|e| AuthError {
+    crate::comfyui::process::open_external(auth_url.as_str()).map_err(|e| AuthError {
         code: "browser_launch_failed".into(),
-        description: Some(e.to_string()),
+        description: Some(e),
     })?;
 
     let code = tokio::time::timeout(
@@ -960,7 +960,7 @@ pub async fn connect_xai(
     // desktop build opens one at all -- in the headless server binary the
     // browser here would be the host's rather than the person signing in.
     #[cfg(feature = "desktop")]
-    let _ = open::that(auth.best_uri());
+    let _ = crate::comfyui::process::open_external(auth.best_uri());
 
     poll_device_token(client, &meta.token_endpoint, client_id, &auth).await
 }

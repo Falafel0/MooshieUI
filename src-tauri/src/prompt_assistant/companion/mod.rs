@@ -337,7 +337,7 @@ pub async fn connect(state: &AppState, provider: &str) -> Result<(), AppError> {
                 if !valid_openai_login_url(auth_url) {
                     return Err(error("Unexpected ChatGPT sign-in destination."));
                 }
-                open::that(auth_url)
+                crate::comfyui::process::open_external(auth_url)
                     .map_err(|_| error("Could not open your browser for ChatGPT sign-in."))?;
                 let id = login["loginId"]
                     .as_str()

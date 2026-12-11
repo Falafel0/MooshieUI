@@ -327,6 +327,42 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            use tauri::Manager;
+            let has_deep_link =
+                deep_link::extract_first_artist_deep_link(argv.iter().skip(1)).is_some();
+            if !has_deep_link {
+                if let Some(app_state) = app.try_state::<Arc<AppState>>() {
+                    let is_app_mode = app_state
+                        .app_mode_active
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let web_running = app_state
+                        .web_server_running
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if !is_app_mode && web_running {
+                        let port = crate::lan_discovery::snapshot()
+                            .0
+                            .map(|e| e.port)
+                            .unwrap_or_else(|| {
+                                app_state
+                                    .config
+                                    .try_read()
+                                    .map(|c| c.ui_server_port)
+                                    .unwrap_or(3200)
+                            });
+                        let url = format!("http://127.0.0.1:{}", port);
+                        std::thread::spawn(move || {
+                            if let Err(e) = crate::comfyui::process::open_external(&url) {
+                                log::warn!(
+                                    "single-instance browser open failed for {}: {}",
+                                    url,
+                                    e
+                                );
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
             deep_link::focus_main_window(app);
             deep_link::handle_incoming_urls(app, argv.iter().skip(1));
         }))
@@ -416,7 +452,9 @@ pub fn run() {
                 // Open the default browser
                 let url = format!("http://127.0.0.1:{}", actual_port);
                 log::info!("Opening browser at {}", url);
-                let _ = open::that(&url);
+                if let Err(e) = crate::comfyui::process::open_external(&url) {
+                    log::error!("Failed to open browser at {}: {}", url, e);
+                }
             } else {
                 // App mode with LAN access on: serve the browser UI to other
                 // devices while the owner keeps using this window. No

@@ -1416,9 +1416,10 @@ pub async fn open_directory(path: String) -> Result<(), AppError> {
     }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&path_str)
-            .spawn()
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(&path_str);
+        crate::comfyui::process::strip_appimage_gui_env_std(&mut cmd);
+        cmd.spawn()
             .map_err(|e| AppError::Other(format!("Failed to open directory: {}", e)))?;
     }
     Ok(())

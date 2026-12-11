@@ -8070,7 +8070,10 @@ async fn dispatch_command(
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = tokio::process::Command::new("xdg-open").arg(&path).spawn();
+                let mut cmd = tokio::process::Command::new("xdg-open");
+                cmd.arg(&path);
+                crate::comfyui::process::strip_appimage_gui_env_std(cmd.as_std_mut());
+                let _ = cmd.spawn();
             }
             Ok(serde_json::json!(null))
         }

@@ -226,13 +226,30 @@ pub async fn switch_to_browser_mode(
         webserver::start_heartbeat_watchdog(shared_state, 120);
     }
 
-    // Open the browser
+    // Open the browser (using blocking task + AppImage-safe launcher so
+    // Linux AppImage library overrides do not crash xdg-open / default browser).
     let url = format!("http://127.0.0.1:{}", port);
+    let url_for_open = url.clone();
     log::info!("switch_to_browser_mode: opening {}", url);
-    match open::that(&url) {
-        Ok(_) => log::info!("switch_to_browser_mode: open::that succeeded"),
+    let open_res = tokio::task::spawn_blocking(move || {
+        crate::comfyui::process::open_external(&url_for_open)
+    })
+    .await;
+    match open_res {
+        Ok(Ok(())) => log::info!("switch_to_browser_mode: open_external succeeded"),
+        Ok(Err(e)) => {
+            log::error!("switch_to_browser_mode: open_external failed: {}", e);
+            edit_and_save(&state, |cfg| cfg.browser_mode = false).await?;
+            state
+                .app_mode_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(AppError::Other(format!(
+                "Failed to open browser at {}: {}",
+                url, e
+            )));
+        }
         Err(e) => {
-            log::error!("switch_to_browser_mode: open::that failed: {}", e);
+            log::error!("switch_to_browser_mode: open_external task panicked: {}", e);
             edit_and_save(&state, |cfg| cfg.browser_mode = false).await?;
             state
                 .app_mode_active

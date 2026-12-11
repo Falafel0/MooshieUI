@@ -135,6 +135,173 @@ fn strip_appimage_env_std(cmd: &mut std::process::Command) {
     cmd.env("PATH", filtered_path);
 }
 
+#[cfg(any(target_os = "linux", test))]
+const APPIMAGE_GUI_STRIP_ENV_VARS: &[&str] = &[
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+    "PERLLIB",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GIO_MODULE_DIR",
+    "GI_TYPELIB_PATH",
+    "GSETTINGS_SCHEMA_DIR",
+    "GTK_DATA_PREFIX",
+    "GTK_EXE_PREFIX",
+    "GTK_IM_MODULE_FILE",
+    "GTK_PATH",
+    "GTK_THEME",
+    "GST_PLUGIN_SYSTEM_PATH",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn filter_appimage_path_list(value: &str, appdir: Option<&str>) -> String {
+    let clean_appdir = appdir.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty());
+    value
+        .split(':')
+        .filter(|entry| {
+            if entry.is_empty() || entry.contains("/tmp/.mount_") {
+                return false;
+            }
+            if let Some(prefix) = clean_appdir {
+                let normalized = entry.trim_end_matches('/');
+                if normalized == prefix
+                    || normalized
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Strip AppImage-bundled library, GTK, Qt, GIO, and PATH overrides from a
+/// blocking `std::process::Command` so external desktop tools and browsers link
+/// against host libraries instead of the AppImage runtime.
+#[cfg(target_os = "linux")]
+pub(crate) fn strip_appimage_gui_env_std(cmd: &mut std::process::Command) {
+    let has_appimage = std::env::var_os("APPIMAGE").is_some()
+        || std::env::var_os("APPDIR").is_some()
+        || std::env::var("LD_LIBRARY_PATH")
+            .map(|v| v.contains("/tmp/.mount_"))
+            .unwrap_or(false);
+    if !has_appimage {
+        return;
+    }
+
+    let appdir = std::env::var("APPDIR").ok();
+    for var in APPIMAGE_STRIP_ENV_VARS
+        .iter()
+        .chain(APPIMAGE_GUI_STRIP_ENV_VARS.iter())
+    {
+        cmd.env_remove(var);
+    }
+
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", filter_appimage_path_list(&path, appdir.as_deref()));
+    }
+    if let Ok(xdg_data_dirs) = std::env::var("XDG_DATA_DIRS") {
+        let filtered = filter_appimage_path_list(&xdg_data_dirs, appdir.as_deref());
+        if filtered.is_empty() {
+            cmd.env_remove("XDG_DATA_DIRS");
+        } else {
+            cmd.env("XDG_DATA_DIRS", filtered);
+        }
+    }
+}
+
+/// Open an external URL or local path using host desktop tools without leaking
+/// Linux AppImage libraries (`LD_LIBRARY_PATH`, GTK/Qt/GIO hooks, etc.).
+pub(crate) fn open_external(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{ErrorKind, Read};
+        use std::process::{Command, Stdio};
+
+        let candidates: [(&str, &[&str]); 4] = [
+            ("xdg-open", &[target]),
+            ("gio", &["open", target]),
+            ("kde-open", &[target]),
+            ("kde-open5", &[target]),
+        ];
+        let mut last_error = String::from("No desktop URL opener succeeded.");
+
+        for (program, args) in candidates {
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            strip_appimage_gui_env_std(&mut cmd);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    last_error = format!("{program}: {e}");
+                    log::warn!("open_external: failed to spawn {program}: {e}");
+                    continue;
+                }
+            };
+
+            let mut exited_error: Option<String> = None;
+            let mut succeeded = false;
+            for _ in 0..16 {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if status.success() {
+                            succeeded = true;
+                        } else {
+                            let mut err_buf = String::new();
+                            if let Some(mut stderr) = child.stderr.take() {
+                                let _ = stderr.read_to_string(&mut err_buf);
+                            }
+                            let msg = err_buf.trim();
+                            last_error = if msg.is_empty() {
+                                format!("{program} exited with status {status}")
+                            } else {
+                                format!("{program} exited with status {status}: {msg}")
+                            };
+                            log::warn!("open_external: {last_error}");
+                            exited_error = Some(last_error.clone());
+                        }
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(e) => {
+                        last_error = format!("{program} wait error: {e}");
+                        log::warn!("open_external: {last_error}");
+                        exited_error = Some(last_error.clone());
+                        break;
+                    }
+                }
+            }
+
+            if succeeded {
+                return Ok(());
+            }
+            if exited_error.is_none() {
+                std::thread::spawn(move || {
+                    let _ = child.wait_with_output();
+                });
+                return Ok(());
+            }
+        }
+
+        Err(last_error)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        open::that(target).map_err(|e| e.to_string())
+    }
+}
+
 /// `None` when not running under an AppImage; otherwise the current `PATH`
 /// with AppImage-internal mount entries filtered out.
 #[cfg(target_os = "linux")]
@@ -143,12 +310,10 @@ fn appimage_env_overrides() -> Option<String> {
         return None;
     }
     let path = std::env::var("PATH").unwrap_or_default();
-    Some(
-        path.split(':')
-            .filter(|p| !p.contains("/tmp/.mount_"))
-            .collect::<Vec<_>>()
-            .join(":"),
-    )
+    Some(filter_appimage_path_list(
+        &path,
+        std::env::var("APPDIR").ok().as_deref(),
+    ))
 }
 
 /// True when the venv's installed torch build reports a usable GPU accelerator
@@ -3044,6 +3209,29 @@ mod tests {
                 "missing {expected} from APPIMAGE_STRIP_ENV_VARS"
             );
         }
+    }
+
+    #[test]
+    fn appimage_gui_strip_vars_and_path_filter_remove_mount_entries() {
+        for expected in [
+            "APPDIR",
+            "APPIMAGE",
+            "GTK_PATH",
+            "GIO_MODULE_DIR",
+            "GDK_PIXBUF_MODULE_FILE",
+            "GSETTINGS_SCHEMA_DIR",
+            "QT_PLUGIN_PATH",
+            "PERLLIB",
+        ] {
+            assert!(
+                super::APPIMAGE_GUI_STRIP_ENV_VARS.contains(&expected),
+                "missing {expected} from APPIMAGE_GUI_STRIP_ENV_VARS"
+            );
+        }
+
+        let input = "/tmp/.mount_Mooshi123/usr/bin:/custom/appdir/usr/bin:/usr/local/bin:/usr/bin:";
+        let filtered = super::filter_appimage_path_list(input, Some("/custom/appdir"));
+        assert_eq!(filtered, "/usr/local/bin:/usr/bin");
     }
 }
 
