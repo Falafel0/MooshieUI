@@ -6852,5 +6852,13 @@ const ru: Record<string, string> = {
   "canvas.result.discard_all_tip": "Отклонить все непринятые результаты (слои не удаляются)",
   "canvas.result.select_to_review": "Ожидают решения: {count}",
   "canvas.result.review_first": "Открыть",
+  "canvas.session.title": "История сессии",
+  "canvas.session.click_hint": "Нажмите на миниатюру для предпросмотра или добавления слоем",
+  "canvas.session.preview": "Предпросмотр",
+  "canvas.session.add_layer": "Добавить слоем",
+  "canvas.session.set_base": "Сделать базой",
+  "canvas.session.set_base_tip": "Заменить базовое изображение этим (можно отменить, слои сохранятся)",
+  "canvas.session.layer_name": "Слой из истории {n}",
+  "canvas.status.pending_results": "Ожидают решения: {count}",
 };
 export default ru;

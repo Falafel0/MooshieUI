@@ -6852,5 +6852,13 @@ const it: Record<string, string> = {
   "canvas.result.discard_all_tip": "Scarta i risultati non accettati (non elimina i livelli)",
   "canvas.result.select_to_review": "{count} risultato/i in attesa",
   "canvas.result.review_first": "Esamina",
+  "canvas.session.title": "Cronologia sessione",
+  "canvas.session.click_hint": "Clicca per anteprima o aggiungi come livello",
+  "canvas.session.preview": "Anteprima",
+  "canvas.session.add_layer": "Aggiungi livello",
+  "canvas.session.set_base": "Imposta base",
+  "canvas.session.set_base_tip": "Sostituisci immagine base (annullabile, mantiene livelli)",
+  "canvas.session.layer_name": "Livello sessione {n}",
+  "canvas.status.pending_results": "{count} da rivedere",
 };
 export default it;

@@ -6881,5 +6881,13 @@ const es: Record<string, string> = {
   "canvas.result.discard_all_tip": "Descartar resultados no aceptados (no borra capas)",
   "canvas.result.select_to_review": "{count} resultado(s) pendientes",
   "canvas.result.review_first": "Revisar",
+  "canvas.session.title": "Historial de sesión",
+  "canvas.session.click_hint": "Haz clic para previsualizar o añadir como capa",
+  "canvas.session.preview": "Vista previa",
+  "canvas.session.add_layer": "Añadir capa",
+  "canvas.session.set_base": "Usar como base",
+  "canvas.session.set_base_tip": "Reemplazar imagen base (reversible, conserva capas)",
+  "canvas.session.layer_name": "Capa de sesión {n}",
+  "canvas.status.pending_results": "{count} por revisar",
 };
 export default es;

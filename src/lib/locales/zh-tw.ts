@@ -6852,5 +6852,13 @@ const zhTw: Record<string, string> = {
   "canvas.result.discard_all_tip": "捨棄所有未採納的結果（不刪除圖層）",
   "canvas.result.select_to_review": "{count} 個結果等待決定",
   "canvas.result.review_first": "檢視",
+  "canvas.session.title": "工作階段歷史",
+  "canvas.session.click_hint": "點擊縮圖以預覽或新增為圖層",
+  "canvas.session.preview": "預覽",
+  "canvas.session.add_layer": "新增為圖層",
+  "canvas.session.set_base": "設為底圖",
+  "canvas.session.set_base_tip": "替換底圖（可復原，保留圖層）",
+  "canvas.session.layer_name": "歷史圖層 {n}",
+  "canvas.status.pending_results": "{count} 個待處理",
 };
 export default zhTw;

@@ -6878,5 +6878,13 @@ const fr: Record<string, string> = {
   "canvas.result.discard_all_tip": "Ignorer les résultats non acceptés (ne supprime aucun calque)",
   "canvas.result.select_to_review": "{count} résultat(s) en attente",
   "canvas.result.review_first": "Examiner",
+  "canvas.session.title": "Historique de session",
+  "canvas.session.click_hint": "Cliquez pour prévisualiser ou ajouter en calque",
+  "canvas.session.preview": "Aperçu",
+  "canvas.session.add_layer": "Ajouter en calque",
+  "canvas.session.set_base": "Définir comme base",
+  "canvas.session.set_base_tip": "Remplacer l'image de base (annulable, conserve les calques)",
+  "canvas.session.layer_name": "Calque de session {n}",
+  "canvas.status.pending_results": "{count} à examiner",
 };
 export default fr;

@@ -6806,5 +6806,13 @@ const en: Record<string, string> = {
   "canvas.result.discard_all_tip": "Discard all unaccepted results (never clears layers)",
   "canvas.result.select_to_review": "{count} result(s) waiting for review",
   "canvas.result.review_first": "Review",
+  "canvas.session.title": "Session History",
+  "canvas.session.click_hint": "Click a thumbnail to preview or add as layer",
+  "canvas.session.preview": "Preview",
+  "canvas.session.add_layer": "Add as Layer",
+  "canvas.session.set_base": "Set as Base",
+  "canvas.session.set_base_tip": "Replace Base Image with this image (undoable, keeps layers)",
+  "canvas.session.layer_name": "Session Layer {n}",
+  "canvas.status.pending_results": "{count} to review",
 };
 export default en;

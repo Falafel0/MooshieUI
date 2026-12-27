@@ -1564,6 +1564,51 @@ class CanvasStore {
     );
   }
 
+  /**
+   * Non-destructively insert an image as a new unlocked raster layer right
+   * above the topmost existing raster layer (preserving Base Image and all
+   * masks, regions, and ControlNet overlays).
+   */
+  addRasterLayerFromImage(
+    url: string,
+    opts?: { name?: string; owned?: boolean },
+  ): string {
+    if (opts?.owned) this.trackOwnedUrl(url);
+
+    const existingRasters = this.layers.filter((l) => l.type === "raster");
+    const maxRasterOrder = existingRasters.reduce((m, l) => Math.max(m, l.order), -1);
+    const insertOrder = maxRasterOrder + 1;
+
+    this.layers = this.layers.map((l) =>
+      l.order >= insertOrder ? { ...l, order: l.order + 1 } : l,
+    );
+
+    const layerCount =
+      this.layers.filter((l) => l.type === "raster" && !l.rasterSettings?.isBase).length + 1;
+    const newId = genLayerId();
+    const newLayer: CanvasLayer = {
+      id: newId,
+      name: opts?.name ?? locale.t("canvas.session.layer_name", { n: String(layerCount) }),
+      type: "raster",
+      visible: true,
+      opacity: 1,
+      locked: false,
+      order: insertOrder,
+      rasterSettings: {
+        blendMode: "source-over",
+        isBase: false,
+        origin: "import",
+        imageUrl: url,
+        uploadedInputName: null,
+      },
+    };
+
+    this.layers = [...this.layers, newLayer];
+    this.setLayerThumbnail(newId, url);
+    this.queueLayerHydration(newId, url, true);
+    return newId;
+  }
+
   consumeLayerHydrations(): LayerHydrationRequest[] {
     if (this.pendingLayerHydrations.length === 0) return [];
     const items = this.pendingLayerHydrations;

@@ -6877,5 +6877,13 @@ const ja: Record<string, string> = {
   "canvas.result.discard_all_tip": "未採用の結果をすべて破棄（レイヤーは保持）",
   "canvas.result.select_to_review": "確認待ちの結果: {count}",
   "canvas.result.review_first": "確認",
+  "canvas.session.title": "セッション履歴",
+  "canvas.session.click_hint": "サムネイルをクリックしてプレビューまたはレイヤー追加",
+  "canvas.session.preview": "プレビュー",
+  "canvas.session.add_layer": "レイヤー追加",
+  "canvas.session.set_base": "ベースに設定",
+  "canvas.session.set_base_tip": "ベース画像を置換（元に戻せます・レイヤー保持）",
+  "canvas.session.layer_name": "履歴レイヤー {n}",
+  "canvas.status.pending_results": "確認待ち {count}",
 };
 export default ja;

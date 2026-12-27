@@ -6852,5 +6852,13 @@ const ko: Record<string, string> = {
   "canvas.result.discard_all_tip": "미적용 결과를 모두 버립니다 (레이어 유지)",
   "canvas.result.select_to_review": "검토 대기 중: {count}",
   "canvas.result.review_first": "검토",
+  "canvas.session.title": "세션 기록",
+  "canvas.session.click_hint": "썸네일을 클릭해 미리보거나 레이어로 추가",
+  "canvas.session.preview": "미리보기",
+  "canvas.session.add_layer": "레이어 추가",
+  "canvas.session.set_base": "베이스로 설정",
+  "canvas.session.set_base_tip": "베이스 이미지 교체 (실행 취소 가능, 레이어 유지)",
+  "canvas.session.layer_name": "세션 레이어 {n}",
+  "canvas.status.pending_results": "검토 대기 {count}",
 };
 export default ko;

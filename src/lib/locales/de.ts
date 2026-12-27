@@ -6854,5 +6854,13 @@ const de: Record<string, string> = {
   "canvas.result.discard_all_tip": "Alle nicht übernommenen Ergebnisse verwerfen (Ebenen bleiben)",
   "canvas.result.select_to_review": "{count} Ergebnis(se) warten auf Prüfung",
   "canvas.result.review_first": "Prüfen",
+  "canvas.session.title": "Sitzungsverlauf",
+  "canvas.session.click_hint": "Vorschaubild anklicken für Vorschau oder als Ebene",
+  "canvas.session.preview": "Vorschau",
+  "canvas.session.add_layer": "Als Ebene",
+  "canvas.session.set_base": "Als Basis",
+  "canvas.session.set_base_tip": "Basisbild durch dieses Bild ersetzen (rückgängig machbar, Ebenen bleiben)",
+  "canvas.session.layer_name": "Sitzungsebene {n}",
+  "canvas.status.pending_results": "{count} zur Prüfung",
 };
 export default de;

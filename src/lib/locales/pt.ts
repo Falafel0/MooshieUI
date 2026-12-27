@@ -6853,5 +6853,13 @@ const pt: Record<string, string> = {
   "canvas.result.discard_all_tip": "Descartar resultados não aceitos (não apaga camadas)",
   "canvas.result.select_to_review": "{count} resultado(s) aguardando revisão",
   "canvas.result.review_first": "Revisar",
+  "canvas.session.title": "Histórico da sessão",
+  "canvas.session.click_hint": "Clique na miniatura para visualizar ou adicionar camada",
+  "canvas.session.preview": "Visualizar",
+  "canvas.session.add_layer": "Adicionar camada",
+  "canvas.session.set_base": "Definir base",
+  "canvas.session.set_base_tip": "Substituir imagem base (desfazível, mantém camadas)",
+  "canvas.session.layer_name": "Camada da sessão {n}",
+  "canvas.status.pending_results": "{count} para revisar",
 };
 export default pt;

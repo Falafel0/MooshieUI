@@ -6853,5 +6853,13 @@ const zh: Record<string, string> = {
   "canvas.result.discard_all_tip": "丢弃所有未采纳的结果（不删除图层）",
   "canvas.result.select_to_review": "{count} 个结果等待决定",
   "canvas.result.review_first": "查看",
+  "canvas.session.title": "会话历史",
+  "canvas.session.click_hint": "点击缩略图以预览或添加为图层",
+  "canvas.session.preview": "预览",
+  "canvas.session.add_layer": "添加为图层",
+  "canvas.session.set_base": "设为底图",
+  "canvas.session.set_base_tip": "替换底图（可撤销，保留图层）",
+  "canvas.session.layer_name": "历史图层 {n}",
+  "canvas.status.pending_results": "{count} 个待处理",
 };
 export default zh;

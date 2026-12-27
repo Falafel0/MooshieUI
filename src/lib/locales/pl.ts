@@ -6891,5 +6891,13 @@ const pl: Record<string, string> = {
   "canvas.result.discard_all_tip": "Odrzuć wszystkie niezaakceptowane wyniki (bez usuwania warstw)",
   "canvas.result.select_to_review": "Oczekujące wyniki: {count}",
   "canvas.result.review_first": "Przejrzyj",
+  "canvas.session.title": "Historia sesji",
+  "canvas.session.click_hint": "Kliknij miniaturę, aby podejrzeć lub dodać jako warstwę",
+  "canvas.session.preview": "Podgląd",
+  "canvas.session.add_layer": "Dodaj warstwę",
+  "canvas.session.set_base": "Ustaw jako bazę",
+  "canvas.session.set_base_tip": "Zastąp obraz bazowy (można cofnąć, warstwy zachowane)",
+  "canvas.session.layer_name": "Warstwa sesji {n}",
+  "canvas.status.pending_results": "{count} do oceny",
 };
 export default pl;
