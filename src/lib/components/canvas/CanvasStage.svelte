@@ -14,17 +14,20 @@
   import { isTypingTarget } from "../../utils/shortcuts.js";
   import {
     computeMaskBoundsFromAlpha,
-    dilateAlphaMask,
+    expandMaskBounds,
     extractAlphaFromCanvas,
     planMaskedCrop,
     type CropPlan,
   } from "../../utils/inpaintCrop.js";
+  import { isTauri } from "../../utils/ipc.js";
   import { decodeSam3MaskToAlphaCanvas, tintAlphaMaskCanvas } from "../../utils/sam3.js";
   import ColorTooltip from "../ui/ColorTooltip.svelte";
 
+  const isTauriLinux = isTauri && /linux/i.test(navigator.platform || navigator.userAgent);
+
   // Hide editable mask/region overlays while a finished result is being previewed
   // (unless Compare is toggled or user started painting again).
-  const hideInpaintMask = $derived(canvas.shouldHideInpaintMask && !progress.isGenerating);
+  const hideInpaintMask = $derived(canvas.shouldHideInpaintMask);
 
   let containerEl: HTMLDivElement | undefined = $state();
   let stage: Konva.Stage | null = null;
@@ -66,9 +69,14 @@
   let isSpacePanning = false;
   let panHoldKey: string | null = null;
   let currentLine: Konva.Line | null = null;
+  let strokePoints: number[] = [];
+  let strokeDrawRaf: number | null = null;
   let activeStrokeTool: "brush" | "eraser" | null = null;
   let lastPointerPos: { x: number; y: number } | null = null;
   let brushCursor: Konva.Circle | null = null;
+  let uiCursorRaf: number | null = null;
+  let pendingCursorScreen: { x: number; y: number; r: number; stroke: string; show: boolean } | null = null;
+  let lastCursorStoreUpdate = 0;
 
   // Rectangle tool state
   let isDrawingRect = false;
@@ -87,9 +95,10 @@
   // Alt-held quick eyedropper
   let isAltEyedropper = false;
 
-  // Per-layer thumbnail regeneration (RAF-deduped per layer id)
-  let thumbRafs = new Map<string, number>();
+  // Per-layer thumbnail regeneration (debounced per layer id)
+  let thumbTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let thumbInitialized = new Set<string>();
+  let cropBoxTimer: ReturnType<typeof setTimeout> | null = null;
 
   let containerW = 0;
   let containerH = 0;
@@ -106,15 +115,27 @@
     if (tooltipRaf !== null) {
       cancelAnimationFrame(tooltipRaf);
     }
+    if (strokeDrawRaf !== null) {
+      cancelAnimationFrame(strokeDrawRaf);
+      strokeDrawRaf = null;
+    }
+    if (uiCursorRaf !== null) {
+      cancelAnimationFrame(uiCursorRaf);
+      uiCursorRaf = null;
+    }
+    if (cropBoxTimer !== null) {
+      clearTimeout(cropBoxTimer);
+      cropBoxTimer = null;
+    }
     canvas.isPointerOverStage = false;
     if (viewportRaf !== null) {
       cancelAnimationFrame(viewportRaf);
       viewportRaf = null;
     }
-    for (const raf of thumbRafs.values()) {
-      cancelAnimationFrame(raf);
+    for (const timer of thumbTimers.values()) {
+      clearTimeout(timer);
     }
-    thumbRafs.clear();
+    thumbTimers.clear();
     canvasHistory.setOnRestored(null);
     canvas.setSam3Handlers(null, null);
     if (stage) {
@@ -131,9 +152,16 @@
     });
   }
 
-  function updateTooltip(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
+  function updateTooltip() {
     tooltipRaf = null;
-    if (!stage || isDrawing || isPanning || isDrawingRect || isMovingLayer) {
+    if (
+      !stage ||
+      canvas.activeTool !== "eyedropper" ||
+      isDrawing ||
+      isPanning ||
+      isDrawingRect ||
+      isMovingLayer
+    ) {
       tooltipVisible = false;
       return;
     }
@@ -147,6 +175,8 @@
     const compositeCanvas = stage.toCanvas({ pixelRatio: 1 });
     const ctx = compositeCanvas.getContext("2d")!;
     const pixel = ctx.getImageData(Math.round(pointerPos.x), Math.round(pointerPos.y), 1, 1).data;
+    compositeCanvas.width = 0;
+    compositeCanvas.height = 0;
 
     if (pixel[3] > 0) {
       const hex = `#${pixel[0].toString(16).padStart(2, "0")}${pixel[1].toString(16).padStart(2, "0")}${pixel[2].toString(16).padStart(2, "0")}`;
@@ -160,6 +190,12 @@
 
   function initStage() {
     if (!containerEl) return;
+
+    // On Linux Tauri WebKitGTK (DMABUF disabled), HiDPI Konva backing stores
+    // multiply software-composited SHM cost by 4x across every layer.
+    if (isTauriLinux) {
+      Konva.pixelRatio = 1;
+    }
 
     const rect = containerEl.getBoundingClientRect();
     containerW = rect.width;
@@ -295,7 +331,7 @@
           width: canvas.canvasWidth,
           height: canvas.canvasHeight,
           listening: false,
-          opacity: 1,
+          opacity: canvas.previewOpacity,
         });
         pendingResultLayer.add(pendingResultNode);
       } else {
@@ -304,6 +340,7 @@
         pendingResultNode.y(0);
         pendingResultNode.width(canvas.canvasWidth);
         pendingResultNode.height(canvas.canvasHeight);
+        pendingResultNode.opacity(canvas.previewOpacity);
       }
       reorderStageLayers();
       pendingResultLayer.batchDraw();
@@ -662,12 +699,13 @@
   }
 
   function scheduleThumbRefresh(id: string) {
-    if (thumbRafs.has(id)) return;
-    const raf = requestAnimationFrame(() => {
-      thumbRafs.delete(id);
+    const existing = thumbTimers.get(id);
+    if (existing !== undefined) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      thumbTimers.delete(id);
       refreshLayerThumbnail(id);
-    });
-    thumbRafs.set(id, raf);
+    }, 150);
+    thumbTimers.set(id, timer);
   }
 
   function loadImageEl(src: string): Promise<HTMLImageElement> {
@@ -867,6 +905,14 @@
     refreshCropBoxOverlay();
   }
 
+  function scheduleCropBoxRefresh(delayMs = 50) {
+    if (cropBoxTimer !== null) clearTimeout(cropBoxTimer);
+    cropBoxTimer = setTimeout(() => {
+      cropBoxTimer = null;
+      refreshCropBoxOverlay();
+    }, delayMs);
+  }
+
   function refreshCropBoxOverlay() {
     const active = canvas.activeLayer;
     if (!stage || !active || (active.type !== "mask" && active.type !== "region")) {
@@ -894,14 +940,19 @@
     }
 
     const rawAlpha = extractAlphaFromCanvas(layerCanvas, 8);
-    const grow = active.type === "mask" ? (active.maskSettings?.growMaskBy ?? 6) : generation.growMaskBy;
-    const dilated = dilateAlphaMask(rawAlpha, canvas.canvasWidth, canvas.canvasHeight, grow);
-    const bounds = computeMaskBoundsFromAlpha(dilated, canvas.canvasWidth, canvas.canvasHeight, 8);
-    if (!bounds) {
+    layerCanvas.width = 0;
+    layerCanvas.height = 0;
+    const rawBounds = computeMaskBoundsFromAlpha(rawAlpha, canvas.canvasWidth, canvas.canvasHeight, 8);
+    if (!rawBounds) {
       activeCropPlan = null;
       renderCropBoxGroup();
       return;
     }
+
+    // Expanding the bounding box by `grow` is mathematically identical to
+    // bounds(dilateAlphaMask(rawAlpha, grow)) and avoids scanning 4M+ pixels.
+    const grow = active.type === "mask" ? (active.maskSettings?.growMaskBy ?? 6) : generation.growMaskBy;
+    const bounds = expandMaskBounds(rawBounds, grow, canvas.canvasWidth, canvas.canvasHeight);
 
     const padding =
       active.type === "mask"
@@ -1024,6 +1075,7 @@
       const color = tool === "eraser" ? "#000000" : style.color;
       const drawOpacity = tool === "eraser" ? 1 : style.opacity;
 
+      strokePoints = [pos.x, pos.y, pos.x, pos.y];
       currentLine = new Konva.Line({
         stroke: color,
         strokeWidth: canvas.brushSettings.size,
@@ -1032,7 +1084,7 @@
         lineCap: "round",
         lineJoin: "round",
         tension: 0,
-        points: [pos.x, pos.y, pos.x, pos.y],
+        points: strokePoints,
         listening: false,
       });
 
@@ -1120,20 +1172,37 @@
     if (!pointerPos) return;
 
     const canvasPos = getCanvasPos(e);
-    canvas.cursorPos = canvasPos;
+    const now = performance.now();
+    if (now - lastCursorStoreUpdate >= 50) {
+      lastCursorStoreUpdate = now;
+      canvas.cursorPos = canvasPos;
+    }
 
     if (brushCursor && canvasPos) {
       const tool = activeStrokeTool ?? canvas.activeTool;
       const showCursor = tool === "brush" || tool === "eraser";
-      brushCursor.visible(showCursor);
-      if (showCursor) {
-        const { zoom, panX, panY } = canvas.viewport;
-        brushCursor.x(canvasPos.x * zoom + panX);
-        brushCursor.y(canvasPos.y * zoom + panY);
-        brushCursor.radius((canvas.brushSettings.size * zoom) / 2);
-        brushCursor.stroke(tool === "eraser" ? "#ffffff" : canvas.foregroundColor);
-        brushCursor.strokeWidth(1.5);
-        uiLayer?.batchDraw();
+      const { zoom, panX, panY } = canvas.viewport;
+      pendingCursorScreen = {
+        x: canvasPos.x * zoom + panX,
+        y: canvasPos.y * zoom + panY,
+        r: (canvas.brushSettings.size * zoom) / 2,
+        stroke: tool === "eraser" ? "#ffffff" : canvas.foregroundColor,
+        show: showCursor,
+      };
+      if (uiCursorRaf === null) {
+        uiCursorRaf = requestAnimationFrame(() => {
+          uiCursorRaf = null;
+          if (!brushCursor || !pendingCursorScreen) return;
+          brushCursor.visible(pendingCursorScreen.show);
+          if (pendingCursorScreen.show) {
+            brushCursor.x(pendingCursorScreen.x);
+            brushCursor.y(pendingCursorScreen.y);
+            brushCursor.radius(pendingCursorScreen.r);
+            brushCursor.stroke(pendingCursorScreen.stroke);
+            brushCursor.strokeWidth(1.5);
+          }
+          uiLayer?.batchDraw();
+        });
       }
     }
 
@@ -1150,13 +1219,23 @@
       return;
     }
 
-    if (isDrawing && currentLine) {
-      const pos = getCanvasPos(e);
-      if (!pos) return;
-
-      const points = currentLine.points();
-      currentLine.points([...points, pos.x, pos.y]);
-      currentLine.getLayer()?.batchDraw();
+    if (isDrawing && currentLine && canvasPos) {
+      const len = strokePoints.length;
+      const prevX = strokePoints[len - 2];
+      const prevY = strokePoints[len - 1];
+      const dx = canvasPos.x - prevX;
+      const dy = canvasPos.y - prevY;
+      // Skip sub-1.5px jitter to keep long strokes lean and responsive
+      if (dx * dx + dy * dy >= 2.25) {
+        strokePoints.push(canvasPos.x, canvasPos.y);
+        currentLine.points(strokePoints);
+        if (strokeDrawRaf === null) {
+          strokeDrawRaf = requestAnimationFrame(() => {
+            strokeDrawRaf = null;
+            currentLine?.getLayer()?.batchDraw();
+          });
+        }
+      }
     }
 
     if (isDrawingRect && rectPreview && rectStartPos) {
@@ -1195,15 +1274,17 @@
       const pos = getCanvasPos(e);
       if (!pos) return;
 
-      lassoPoints = [...lassoPoints, pos.x, pos.y];
+      lassoPoints.push(pos.x, pos.y);
       const { zoom, panX, panY } = canvas.viewport;
       const prev = lassoPreviewLine.points();
-      lassoPreviewLine.points([...prev, pos.x * zoom + panX, pos.y * zoom + panY]);
+      prev.push(pos.x * zoom + panX, pos.y * zoom + panY);
+      lassoPreviewLine.points(prev);
       uiLayer?.batchDraw();
     }
 
-    if (tooltipRaf === null) {
-      tooltipRaf = requestAnimationFrame(() => updateTooltip(e));
+    // ONLY sample full-stage pixels when eyedropper is actually active!
+    if (canvas.activeTool === "eyedropper" && tooltipRaf === null) {
+      tooltipRaf = requestAnimationFrame(updateTooltip);
     }
   }
 
@@ -1222,9 +1303,15 @@
     let needsCropRefresh = false;
 
     if (isDrawing) {
+      if (strokeDrawRaf !== null) {
+        cancelAnimationFrame(strokeDrawRaf);
+        strokeDrawRaf = null;
+      }
+      currentLine?.getLayer()?.batchDraw();
       const strokeLayerId = currentLine?.getLayer()?.id();
       isDrawing = false;
       currentLine = null;
+      strokePoints = [];
       activeStrokeTool = null;
       shouldAutoCommitMask = true;
       needsCropRefresh = true;
@@ -1336,8 +1423,13 @@
     }
 
     if (isDrawing) {
+      if (strokeDrawRaf !== null) {
+        cancelAnimationFrame(strokeDrawRaf);
+        strokeDrawRaf = null;
+      }
       isDrawing = false;
       currentLine = null;
+      strokePoints = [];
       activeStrokeTool = null;
     }
 
@@ -1396,6 +1488,8 @@
     const screenX = pos.x * zoom + panX;
     const screenY = pos.y * zoom + panY;
     const pixel = ctx.getImageData(Math.round(screenX), Math.round(screenY), 1, 1).data;
+    compositeCanvas.width = 0;
+    compositeCanvas.height = 0;
 
     if (pixel[3] > 0) {
       const hex = `#${pixel[0].toString(16).padStart(2, "0")}${pixel[1].toString(16).padStart(2, "0")}${pixel[2].toString(16).padStart(2, "0")}`;
@@ -1476,10 +1570,10 @@
     for (const id of [...thumbInitialized]) {
       if (!canvas.layers.find((l) => l.id === id)) {
         thumbInitialized.delete(id);
-        const raf = thumbRafs.get(id);
-        if (raf !== undefined) {
-          cancelAnimationFrame(raf);
-          thumbRafs.delete(id);
+        const timer = thumbTimers.get(id);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          thumbTimers.delete(id);
         }
       }
     }
@@ -1516,7 +1610,7 @@
     void active?.regionSettings?.inpaintArea;
     void active?.regionSettings?.onlyMaskedPadding;
     void active?.regionSettings?.cropTargetSize;
-    refreshCropBoxOverlay();
+    scheduleCropBoxRefresh(50);
   });
 
   let historyDims = { w: 0, h: 0 };
@@ -1548,8 +1642,16 @@
   });
 
   $effect(() => {
-    const previewUrl = !canvas.compareOriginal ? canvas.pendingResultPreviewUrl : null;
+    const previewUrl = !canvas.compareOriginal ? canvas.activePreviewUrl : null;
     updatePendingResultImage(previewUrl);
+  });
+
+  $effect(() => {
+    const opacity = canvas.previewOpacity;
+    if (pendingResultNode && pendingResultLayer) {
+      pendingResultNode.opacity(opacity);
+      pendingResultLayer.batchDraw();
+    }
   });
 
   $effect(() => {

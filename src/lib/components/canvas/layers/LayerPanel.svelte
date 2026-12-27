@@ -76,14 +76,14 @@
   }
 </script>
 
-<div class="space-y-2">
+<div class="space-y-2.5">
   {#each groups as group (group.key)}
-    <div>
+    <div class="rounded-lg border border-neutral-800/80 bg-neutral-950/35 px-2 py-1.5">
       <!-- Group header -->
       <div class="flex items-center gap-1">
         <button
           onclick={() => toggleGroup(group.key)}
-          class="flex-1 flex items-center gap-1.5 py-1 text-left"
+          class="flex-1 flex items-center gap-1.5 py-0.5 text-left"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -97,16 +97,16 @@
           >
             <polyline points="9 18 15 12 9 6" />
           </svg>
-          <span class="text-xs font-medium {activeType === group.key ? group.accentClass : 'text-neutral-400'}">
+          <span class="text-xs font-medium {activeType === group.key ? group.accentClass : 'text-neutral-300'}">
             {locale.t(group.titleKey)}
           </span>
-          <span class="px-1.5 rounded-full bg-neutral-800 text-[10px] text-neutral-400 tabular-nums">
+          <span class="px-1.5 py-0.2 rounded-full bg-neutral-800/90 border border-neutral-700/60 text-[10px] text-neutral-400 tabular-nums">
             {group.layers.length}
           </span>
         </button>
         <button
           onclick={() => addToGroup(group.key)}
-          class="w-5 h-5 flex items-center justify-center rounded text-neutral-500 hover:text-neutral-200 hover:bg-neutral-800"
+          class="w-5 h-5 flex items-center justify-center rounded-md text-neutral-500 hover:text-neutral-100 hover:bg-neutral-800 transition-colors"
           title={locale.t(group.addKey)}
         >
           <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -115,7 +115,7 @@
 
       <!-- Group body -->
       {#if !collapsed[group.key]}
-        <div class="space-y-1 mt-1">
+        <div class="space-y-1 mt-1.5">
           {#if group.layers.length === 0}
             <p class="px-2 py-1 text-[10px] text-neutral-600 italic">{locale.t('canvas.no_layers')}</p>
           {:else}

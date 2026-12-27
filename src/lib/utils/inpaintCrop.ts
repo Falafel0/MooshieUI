@@ -31,9 +31,45 @@ export interface PreparedStepBuffers {
   cropPlan: CropPlan;
   blendAlphaFull: Uint8Array;
   blendAlphaCrop: Uint8Array;
-  inputPngBytes: number[];
-  maskPngBytes: number[];
-  controlnetPngBytes: number[] | null;
+  inputPngBytes: Uint8Array;
+  maskPngBytes: Uint8Array;
+  controlnetPngBytes: Uint8Array | null;
+}
+
+/** Yield back to the browser/webview event loop so UI updates and paint frames stay responsive. */
+export function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+/** Release a temporary HTMLCanvasElement's backing store promptly (helps WebKitGTK SHM RAM). */
+export function releaseCanvas(c: HTMLCanvasElement | null | undefined): void {
+  if (!c) return;
+  c.width = 0;
+  c.height = 0;
+}
+
+/** Expand a mask bounding box by `grow` pixels on all four sides, clamped to canvas dimensions. */
+export function expandMaskBounds(
+  bounds: MaskBounds,
+  grow: number,
+  width: number,
+  height: number,
+): MaskBounds {
+  const g = Math.max(0, Math.round(grow));
+  if (g === 0) return bounds;
+  return {
+    minX: Math.max(0, bounds.minX - g),
+    minY: Math.max(0, bounds.minY - g),
+    maxX: Math.min(Math.max(0, width - 1), bounds.maxX + g),
+    maxY: Math.min(Math.max(0, height - 1), bounds.maxY + g),
+    pixelCount: bounds.pixelCount,
+  };
 }
 
 export interface StitchedInpaintOutput {
@@ -92,7 +128,12 @@ export function computeMaskBoundsFromAlpha(
   return { minX, minY, maxX, maxY, pixelCount };
 }
 
-/** Exact separable 1D max filter (square structuring element of radius `radius`). */
+/**
+ * Exact separable 1D max filter (square structuring element of radius `radius`)
+ * using an O(1)-per-pixel monotonic deque restricted strictly to the painted
+ * mask ROI expanded by `radius`. Identical output to full-canvas brute-force
+ * max, orders of magnitude faster on 1760×2368+ canvases.
+ */
 export function dilateAlphaMask(
   alpha: Uint8Array,
   width: number,
@@ -102,38 +143,81 @@ export function dilateAlphaMask(
   const r = Math.max(0, Math.round(radius));
   if (r === 0 || width <= 0 || height <= 0) return new Uint8Array(alpha);
 
-  const horiz = new Uint8Array(width * height);
-  for (let y = 0; y < height; y++) {
+  const bounds = computeMaskBoundsFromAlpha(alpha, width, height, 1);
+  if (!bounds) return new Uint8Array(width * height);
+
+  const x0 = Math.max(0, bounds.minX - r);
+  const y0 = Math.max(0, bounds.minY - r);
+  const x1 = Math.min(width - 1, bounds.maxX + r);
+  const y1 = Math.min(height - 1, bounds.maxY + r);
+  const roiW = x1 - x0 + 1;
+  const roiH = y1 - y0 + 1;
+
+  // Monotonic decreasing deque indices
+  const maxDim = Math.max(roiW, roiH);
+  const dq = new Int32Array(maxDim);
+
+  // Horizontal pass on rows that can contribute vertically [y0..y1]
+  const srcY0 = Math.max(0, bounds.minY);
+  const srcY1 = Math.min(height - 1, bounds.maxY);
+  const horiz = new Uint8Array(roiW * roiH);
+
+  for (let y = srcY0; y <= srcY1; y++) {
     const row = y * width;
-    for (let x = 0; x < width; x++) {
-      const start = Math.max(0, x - r);
-      const end = Math.min(width - 1, x + r);
-      let m = 0;
-      for (let kx = start; kx <= end; kx++) {
-        const v = alpha[row + kx];
-        if (v > m) {
-          m = v;
-          if (m === 255) break;
-        }
+    const hRow = (y - y0) * roiW;
+    let head = 0;
+    let tail = 0;
+    let pushIdx = 0;
+
+    // Pre-fill window [0 .. min(roiW - 1, r)]
+    const initEnd = Math.min(roiW - 1, r);
+    for (; pushIdx <= initEnd; pushIdx++) {
+      const val = alpha[row + x0 + pushIdx];
+      while (tail > head && alpha[row + x0 + dq[tail - 1]] <= val) tail--;
+      dq[tail++] = pushIdx;
+    }
+
+    for (let rx = 0; rx < roiW; rx++) {
+      const right = Math.min(roiW - 1, rx + r);
+      while (pushIdx <= right) {
+        const val = alpha[row + x0 + pushIdx];
+        while (tail > head && alpha[row + x0 + dq[tail - 1]] <= val) tail--;
+        dq[tail++] = pushIdx;
+        pushIdx++;
       }
-      horiz[row + x] = m;
+      const left = rx - r;
+      while (head < tail && dq[head] < left) head++;
+      horiz[hRow + rx] = alpha[row + x0 + dq[head]];
     }
   }
 
+  // Vertical pass writing directly into full-size output within ROI
   const out = new Uint8Array(width * height);
-  for (let x = 0; x < width; x++) {
-    for (let y = 0; y < height; y++) {
-      const start = Math.max(0, y - r);
-      const end = Math.min(height - 1, y + r);
-      let m = 0;
-      for (let ky = start; ky <= end; ky++) {
-        const v = horiz[ky * width + x];
-        if (v > m) {
-          m = v;
-          if (m === 255) break;
-        }
+  for (let rx = 0; rx < roiW; rx++) {
+    const gx = x0 + rx;
+    let head = 0;
+    let tail = 0;
+    let pushIdx = 0;
+
+    const initEnd = Math.min(roiH - 1, r);
+    for (; pushIdx <= initEnd; pushIdx++) {
+      const val = horiz[pushIdx * roiW + rx];
+      while (tail > head && horiz[dq[tail - 1] * roiW + rx] <= val) tail--;
+      dq[tail++] = pushIdx;
+    }
+
+    for (let ry = 0; ry < roiH; ry++) {
+      const right = Math.min(roiH - 1, ry + r);
+      while (pushIdx <= right) {
+        const val = horiz[pushIdx * roiW + rx];
+        while (tail > head && horiz[dq[tail - 1] * roiW + rx] <= val) tail--;
+        dq[tail++] = pushIdx;
+        pushIdx++;
       }
-      out[y * width + x] = m;
+      const left = ry - r;
+      while (head < tail && dq[head] < left) head++;
+      const m = horiz[dq[head] * roiW + rx];
+      if (m > 0) out[(y0 + ry) * width + gx] = m;
     }
   }
   return out;
@@ -142,13 +226,13 @@ export function dilateAlphaMask(
 function boxBlurPass(
   src: Uint8Array,
   dst: Uint8Array,
+  tmp: Uint8Array,
   width: number,
   height: number,
   radius: number,
 ): void {
   const r = Math.max(1, radius);
   const windowSize = r * 2 + 1;
-  const tmp = new Uint8Array(width * height);
 
   // Horizontal pass with running sum (edge-clamped)
   for (let y = 0; y < height; y++) {
@@ -180,7 +264,10 @@ function boxBlurPass(
   }
 }
 
-/** 3-pass separable box blur approximating a Gaussian feather of radius `radius`. */
+/**
+ * 3-pass separable box blur approximating a Gaussian feather of radius `radius`,
+ * restricted strictly to the painted mask ROI expanded by `passR * 3 + 1`.
+ */
 export function blurAlphaMask(
   alpha: Uint8Array,
   width: number,
@@ -190,17 +277,39 @@ export function blurAlphaMask(
   const r = Math.max(0, Math.round(radius));
   if (r === 0 || width <= 0 || height <= 0) return new Uint8Array(alpha);
 
+  const bounds = computeMaskBoundsFromAlpha(alpha, width, height, 1);
+  if (!bounds) return new Uint8Array(width * height);
+
   // Split total blur radius across 3 box passes (~sqrt(3) per pass)
   const passR = Math.max(1, Math.round(r / 2));
-  let cur: Uint8Array = new Uint8Array(alpha);
-  let next: Uint8Array = new Uint8Array(width * height);
+  const margin = passR * 3 + 1;
+  const x0 = Math.max(0, bounds.minX - margin);
+  const y0 = Math.max(0, bounds.minY - margin);
+  const x1 = Math.min(width - 1, bounds.maxX + margin);
+  const y1 = Math.min(height - 1, bounds.maxY + margin);
+  const roiW = x1 - x0 + 1;
+  const roiH = y1 - y0 + 1;
+
+  let cur = new Uint8Array(roiW * roiH);
+  for (let ry = 0; ry < roiH; ry++) {
+    const srcStart = (y0 + ry) * width + x0;
+    cur.set(alpha.subarray(srcStart, srcStart + roiW), ry * roiW);
+  }
+  let next = new Uint8Array(roiW * roiH);
+  const tmp = new Uint8Array(roiW * roiH);
+
   for (let pass = 0; pass < 3; pass++) {
-    boxBlurPass(cur, next, width, height, passR);
+    boxBlurPass(cur, next, tmp, roiW, roiH, passR);
     const swap = cur;
     cur = next;
     next = swap;
   }
-  return cur;
+
+  const out = new Uint8Array(width * height);
+  for (let ry = 0; ry < roiH; ry++) {
+    out.set(cur.subarray(ry * roiW, (ry + 1) * roiW), (y0 + ry) * width + x0);
+  }
+  return out;
 }
 
 /**
@@ -432,6 +541,7 @@ export function highQualityResizeCanvas(
     sctx.imageSmoothingEnabled = true;
     sctx.imageSmoothingQuality = "high";
     sctx.drawImage(cur, 0, 0, nextW, nextH);
+    releaseCanvas(cur);
     cur = step;
   }
 
@@ -442,6 +552,7 @@ export function highQualityResizeCanvas(
   outCtx.imageSmoothingEnabled = true;
   outCtx.imageSmoothingQuality = "high";
   outCtx.drawImage(cur, 0, 0, out.width, out.height);
+  releaseCanvas(cur);
   return out;
 }
 
@@ -454,9 +565,25 @@ export async function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> 
   });
 }
 
-export async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<number[]> {
+/**
+ * Fast high-quality WebP preview encoder (3–5x faster and far smaller than
+ * lossless PNG in WebKitGTK on large canvases), falling back to PNG if WebP
+ * encoding isn't supported.
+ */
+export async function canvasToFastPreviewBlob(
+  canvas: HTMLCanvasElement,
+  quality = 0.94,
+): Promise<Blob> {
+  const webp = await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), "image/webp", quality);
+  });
+  if (webp && webp.type === "image/webp") return webp;
+  return canvasToPngBlob(canvas);
+}
+
+export async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   const blob = await canvasToPngBlob(canvas);
-  return Array.from(new Uint8Array(await blob.arrayBuffer()));
+  return new Uint8Array(await blob.arrayBuffer());
 }
 
 export async function loadImageFromBytes(bytes: number[] | Uint8Array): Promise<HTMLImageElement> {
@@ -518,6 +645,7 @@ export async function prepareInpaintStepBuffers(opts: {
         })
       : planWholeCanvasCrop(width, height, 8);
 
+  await yieldToMainThread();
   const blendAlphaFull = blurAlphaMask(dilated, width, height, maskBlur);
   const blendAlphaCrop = cropPlan.isCropped
     ? cropAlphaBuffer(
@@ -530,6 +658,7 @@ export async function prepareInpaintStepBuffers(opts: {
       )
     : blendAlphaFull;
 
+  await yieldToMainThread();
   const inputResized = highQualityResizeCanvas(
     baseCanvas,
     cropPlan.cropX,
@@ -554,8 +683,9 @@ export async function prepareInpaintStepBuffers(opts: {
     cropPlan.targetW,
     cropPlan.targetH,
   );
+  releaseCanvas(maskFullOrCropCanvas);
 
-  let controlnetPngBytes: number[] | null = null;
+  let controlnetPngBytes: Uint8Array | null = null;
   if (controlnetCanvas) {
     const cnResized = highQualityResizeCanvas(
       controlnetCanvas,
@@ -567,12 +697,16 @@ export async function prepareInpaintStepBuffers(opts: {
       cropPlan.targetH,
     );
     controlnetPngBytes = await canvasToPngBytes(cnResized);
+    releaseCanvas(cnResized);
   }
 
+  await yieldToMainThread();
   const [inputPngBytes, maskPngBytes] = await Promise.all([
     canvasToPngBytes(inputResized),
     canvasToPngBytes(maskResized),
   ]);
+  releaseCanvas(inputResized);
+  releaseCanvas(maskResized);
 
   return {
     cropPlan,
@@ -621,15 +755,14 @@ export function stitchInpaintOutput(opts: {
   alphaClipCanvas.width = cropPlan.fullW;
   alphaClipCanvas.height = cropPlan.fullH;
   const aCtx = alphaClipCanvas.getContext("2d")!;
-  aCtx.drawImage(
-    alphaToAlphaMaskCanvas(blendAlphaCrop, cropPlan.cropW, cropPlan.cropH),
-    cropPlan.cropX,
-    cropPlan.cropY,
-  );
+  const alphaMaskSmall = alphaToAlphaMaskCanvas(blendAlphaCrop, cropPlan.cropW, cropPlan.cropH);
+  aCtx.drawImage(alphaMaskSmall, cropPlan.cropX, cropPlan.cropY);
+  releaseCanvas(alphaMaskSmall);
 
   pCtx.globalCompositeOperation = "destination-in";
   pCtx.drawImage(alphaClipCanvas, 0, 0);
   pCtx.globalCompositeOperation = "source-over";
+  releaseCanvas(alphaClipCanvas);
 
   const fullCanvas = document.createElement("canvas");
   fullCanvas.width = cropPlan.fullW;
@@ -642,6 +775,7 @@ export function stitchInpaintOutput(opts: {
   } else {
     fCtx.drawImage(downscaledPatch, 0, 0, cropPlan.fullW, cropPlan.fullH);
   }
+  releaseCanvas(downscaledPatch);
 
   return { fullCanvas, patchCanvas };
 }

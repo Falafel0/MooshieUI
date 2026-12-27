@@ -2,10 +2,13 @@ import type { ControlNetPayload, GenerationParams } from "../types/index.js";
 import { uploadImageBytes } from "./api.js";
 import {
   alphaToAlphaMaskCanvas,
+  canvasToFastPreviewBlob,
   canvasToPngBlob,
   loadImageFromBytes,
   prepareInpaintStepBuffers,
+  releaseCanvas,
   stitchInpaintOutput,
+  yieldToMainThread,
 } from "./inpaintCrop.js";
 import {
   planCanvasInpaintSteps,
@@ -57,6 +60,7 @@ export interface CanvasInpaintChainCallbacks {
 
 export interface CanvasInpaintChainOutput {
   lastPromptId: string;
+  seed: string;
   stepCount: number;
   fullPreviewUrl: string;
   patchPreviewUrl: string;
@@ -235,10 +239,11 @@ export async function runCanvasInpaintChain(opts: {
 
     callbacks.onWaitingForOutput?.();
     let tempFilename: string;
+    const waitOpts = { shouldCancel: callbacks.shouldCancel };
     try {
-      tempFilename = await waitForPromptOutput(submitResult.promptId);
+      tempFilename = await waitForPromptOutput(submitResult.promptId, 600_000, waitOpts);
       if (isFinalOutput) {
-        await waitForPromptCompletion(submitResult.promptId);
+        await waitForPromptCompletion(submitResult.promptId, 600_000, waitOpts);
       }
     } finally {
       unmarkCanvasManagedPrompt(submitResult.promptId);
@@ -249,9 +254,11 @@ export async function runCanvasInpaintChain(opts: {
     }
 
     const outputBytes = await tempOutputToUploadBytes(tempFilename);
+    await yieldToMainThread();
     const generatedImg = await loadImageFromBytes(outputBytes);
 
-    const { fullCanvas } = stitchInpaintOutput({
+    await yieldToMainThread();
+    const { fullCanvas, patchCanvas } = stitchInpaintOutput({
       baseCanvas: workingCanvas,
       generatedImg,
       cropPlan: buffers.cropPlan,
@@ -261,6 +268,9 @@ export async function runCanvasInpaintChain(opts: {
 
     wCtx.clearRect(0, 0, width, height);
     wCtx.drawImage(fullCanvas, 0, 0, width, height);
+    releaseCanvas(fullCanvas);
+    releaseCanvas(patchCanvas);
+    await yieldToMainThread();
   }
 
   // Extract combined transparent-background patch across all modified masks/regions
@@ -269,20 +279,28 @@ export async function runCanvasInpaintChain(opts: {
   combinedPatchCanvas.height = height;
   const cpCtx = combinedPatchCanvas.getContext("2d")!;
   cpCtx.drawImage(workingCanvas, 0, 0, width, height);
+  const unionAlphaCanvas = alphaToAlphaMaskCanvas(unionAlpha, width, height);
   cpCtx.globalCompositeOperation = "destination-in";
-  cpCtx.drawImage(alphaToAlphaMaskCanvas(unionAlpha, width, height), 0, 0);
+  cpCtx.drawImage(unionAlphaCanvas, 0, 0);
   cpCtx.globalCompositeOperation = "source-over";
+  releaseCanvas(unionAlphaCanvas);
 
-  const [fullBlob, patchBlob] = await Promise.all([
-    canvasToPngBlob(workingCanvas),
-    canvasToPngBlob(combinedPatchCanvas),
-  ]);
+  // Encode sequentially with event-loop yields so WebKitGTK never freezes on finish.
+  // Use fast WebP for the opaque full preview and crisp alpha PNG for the patch layer.
+  await yieldToMainThread();
+  const fullBlob = await canvasToFastPreviewBlob(workingCanvas, 0.94);
+  releaseCanvas(workingCanvas);
+
+  await yieldToMainThread();
+  const patchBlob = await canvasToPngBlob(combinedPatchCanvas);
+  releaseCanvas(combinedPatchCanvas);
 
   const fullPreviewUrl = URL.createObjectURL(fullBlob);
   const patchPreviewUrl = URL.createObjectURL(patchBlob);
 
   return {
     lastPromptId,
+    seed: String(resolvedBaseSeed ?? ""),
     stepCount: total,
     fullPreviewUrl,
     patchPreviewUrl,

@@ -6,6 +6,7 @@ import {
   countMaskedPixels,
   cropAlphaBuffer,
   dilateAlphaMask,
+  expandMaskBounds,
   intersectAlphaMasks,
   planMaskedCrop,
   planWholeCanvasCrop,
@@ -101,5 +102,80 @@ describe("inpaintCrop helpers", () => {
     const cropped = cropAlphaBuffer(a, 40, 5, 5, 20, 20);
     assert.equal(cropped.length, 400);
     assert.equal(countMaskedPixels(cropped), 400);
+  });
+
+  it("matches brute-force dilation across soft values, borders, and empty masks", () => {
+    const bruteDilate = (src: Uint8Array, w: number, h: number, r: number): Uint8Array => {
+      const out = new Uint8Array(w * h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let m = 0;
+          for (let dy = -r; dy <= r; dy++) {
+            const ny = y + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (let dx = -r; dx <= r; dx++) {
+              const nx = x + dx;
+              if (nx < 0 || nx >= w) continue;
+              const v = src[ny * w + nx];
+              if (v > m) m = v;
+            }
+          }
+          out[y * w + x] = m;
+        }
+      }
+      return out;
+    };
+
+    const empty = new Uint8Array(32 * 24);
+    assert.deepEqual(dilateAlphaMask(empty, 32, 24, 5), empty);
+    assert.deepEqual(blurAlphaMask(empty, 32, 24, 5), empty);
+
+    const w = 48;
+    const h = 36;
+    const soft = new Uint8Array(w * h);
+    // Corner pixel + interior soft patch + bottom-right edge pixel
+    soft[0] = 180;
+    soft[10 * w + 12] = 95;
+    soft[11 * w + 13] = 240;
+    soft[12 * w + 14] = 130;
+    soft[(h - 1) * w + (w - 1)] = 210;
+
+    for (const r of [1, 3, 6]) {
+      assert.deepEqual(dilateAlphaMask(soft, w, h, r), bruteDilate(soft, w, h, r));
+    }
+
+    const blurred = blurAlphaMask(soft, w, h, 4);
+    assert.ok(blurred[0] > 0);
+    assert.ok(blurred[11 * w + 13] > blurred[11 * w + 18]);
+    assert.ok(blurred[(h - 1) * w + (w - 1)] > 0);
+  });
+
+  it("expands mask bounds identically to dilation bounds without scanning pixels", () => {
+    const mask = makeMask(120, 90, { x: 2, y: 80, w: 10, h: 8 });
+    const raw = computeMaskBoundsFromAlpha(mask, 120, 90)!;
+    const expanded = expandMaskBounds(raw, 6, 120, 90);
+    const dilatedBounds = computeMaskBoundsFromAlpha(dilateAlphaMask(mask, 120, 90, 6), 120, 90)!;
+    assert.equal(expanded.minX, dilatedBounds.minX);
+    assert.equal(expanded.minY, dilatedBounds.minY);
+    assert.equal(expanded.maxX, dilatedBounds.maxX);
+    assert.equal(expanded.maxY, dilatedBounds.maxY);
+  });
+
+  it("handles ROI-bounded dilation and blur quickly on a large canvas", () => {
+    const w = 1760;
+    const h = 2368;
+    const mask = makeMask(w, h, { x: 700, y: 800, w: 220, h: 280 });
+    const t0 = performance.now();
+    const dilated = dilateAlphaMask(mask, w, h, 16);
+    const blurred = blurAlphaMask(dilated, w, h, 12);
+    const elapsedMs = performance.now() - t0;
+
+    const bounds = computeMaskBoundsFromAlpha(dilated, w, h)!;
+    assert.equal(bounds.minX, 684);
+    assert.equal(bounds.maxX, 935);
+    assert.equal(bounds.minY, 784);
+    assert.equal(bounds.maxY, 1095);
+    assert.ok(blurred[900 * w + 800] > 230);
+    assert.ok(elapsedMs < 2000, `Expected fast ROI ops on 1760x2368, took ${elapsedMs.toFixed(1)}ms`);
   });
 });

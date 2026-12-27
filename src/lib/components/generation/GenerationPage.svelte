@@ -123,7 +123,7 @@
 
   let canvasEditorRef: CanvasEditor | undefined = $state();
   let imagePreviewUrl = $state<string | null>(null);
-  const resolvedImagePreviewUrl = $derived(canvas.referenceImageUrl ?? imagePreviewUrl);
+  const resolvedImagePreviewUrl = $derived(canvas.baseImageUrl ?? imagePreviewUrl);
   let maskPreviewUrl = $state<string | null>(null);
   let uploading = $state(false);
   let imageAspect = $state<{ w: number; h: number } | null>(null);
@@ -649,32 +649,41 @@
     if (generation.mode !== "inpainting" && generation.mode !== "outpainting") return;
     generation.width = width;
     generation.height = height;
-
-    if (
-      generation.mode === "inpainting" &&
-      canvas.isCanvasMode &&
-      (canvas.canvasWidth !== width || canvas.canvasHeight !== height)
-    ) {
-      canvas.initCanvas(width, height);
-    }
   }
 
   function applyNormalizedImagePreview(normalized: NormalizedInputImage) {
-    if (imagePreviewUrl) URL.revokeObjectURL(imagePreviewUrl);
+    if (imagePreviewUrl && imagePreviewUrl !== canvas.baseImageUrl) {
+      URL.revokeObjectURL(imagePreviewUrl);
+    }
     imagePreviewUrl = normalized.previewUrl;
     applyImageGeometry(normalized.width, normalized.height);
-    canvas.setReferenceImage(imagePreviewUrl);
+    if (generation.mode === "inpainting") {
+      canvas.setBaseLayerImage({
+        previewUrl: normalized.previewUrl,
+        uploadedInputName: generation.inputImage,
+        width: normalized.width,
+        height: normalized.height,
+        preserveLayers: true,
+        markAsOriginal: true,
+      });
+    } else {
+      canvas.setReferenceImage(imagePreviewUrl);
+    }
   }
 
   function syncInpaintBaseIfNeeded(normalized: NormalizedInputImage, uploadedInputName: string) {
     if (generation.mode !== "inpainting") return;
-    canvas.setInpaintDrawMode("mask");
-    canvas.setInpaintOriginalSource({
+    canvas.setBaseLayerImage({
       previewUrl: normalized.previewUrl,
+      uploadedInputName,
       width: normalized.width,
       height: normalized.height,
-      uploadedInputName,
+      preserveLayers: true,
+      markAsOriginal: true,
     });
+    if (!canvas.activeLayer || canvas.activeLayer.rasterSettings?.isBase) {
+      canvas.setInpaintDrawMode("mask");
+    }
   }
 
   function inputMaxPixels(): number | undefined {
@@ -685,7 +694,7 @@
 
   function resetStagedInputForManualReplacement() {
     canvas.clearStaging();
-    canvas.clearInpaintSession();
+    canvas.clearAllResults();
   }
 
   function getFilenameFromPath(path: string): string {
@@ -901,14 +910,26 @@
   }
 
   function clearImage() {
-    generation.inputImage = null;
+    const oldPreview = imagePreviewUrl;
+    imagePreviewUrl = null;
     imageAspect = null;
-    canvas.clearStaging();
-    canvas.clearInpaintSession();
-    canvas.setReferenceImage(null);
-    if (imagePreviewUrl) {
-      URL.revokeObjectURL(imagePreviewUrl);
-      imagePreviewUrl = null;
+    if (generation.mode === "inpainting") {
+      // Clear ONLY Base Image + staged/queued results; preserve masks, regions, ControlNet, and other layers
+      canvas.setBaseLayerImage({
+        previewUrl: null,
+        uploadedInputName: null,
+        markAsOriginal: true,
+      });
+      canvas.clearStaging();
+      canvas.clearAllResults();
+    } else {
+      generation.inputImage = null;
+      canvas.clearStaging();
+      canvas.clearInpaintSession();
+      canvas.setReferenceImage(null);
+    }
+    if (oldPreview) {
+      URL.revokeObjectURL(oldPreview);
     }
   }
 
@@ -1642,11 +1663,7 @@
     // Only act on the transition so a manual toggle within inpainting isn't overridden.
     if (isInpainting && prevInpaintMode !== true) {
       canvas.isCanvasMode = true;
-      if (
-        generation.inputImage &&
-        resolvedImagePreviewUrl &&
-        !canvas.baseLayer?.rasterSettings?.imageUrl
-      ) {
+      if (generation.inputImage && resolvedImagePreviewUrl) {
         canvas.ensureBaseLayerFromCurrentInput(
           resolvedImagePreviewUrl,
           generation.width,
@@ -2149,7 +2166,7 @@
       {@render sectionHeader("imageInputs", imageSectionOpen, () => (imageSectionOpen = !imageSectionOpen))}
       {#if imageSectionOpen}
         <div class="px-3 pb-3 pt-0.5 space-y-2">
-          {#if canvas.currentPreparedInputImage}
+          {#if generation.mode !== "inpainting" && canvas.currentPreparedInputImage}
             <div class="rounded-md border border-amber-700/50 bg-amber-900/20 p-2 flex items-center justify-between gap-2">
               <span class="text-[11px] text-amber-300">{locale.t('generation.image.staged_active')}</span>
               <button
@@ -2162,8 +2179,15 @@
             </div>
           {/if}
 
-          <div class="{canvas.currentPreparedInputImage ? 'opacity-50 pointer-events-none' : ''}">
-            <p class="text-xs text-neutral-400 mb-1">{locale.t('generation.image.input')}</p>
+          <div class="{generation.mode !== 'inpainting' && canvas.currentPreparedInputImage ? 'opacity-50 pointer-events-none' : ''}">
+            <div class="flex items-center justify-between mb-1">
+              <p class="text-xs text-neutral-400">{locale.t('generation.image.input')}</p>
+              {#if generation.mode === "inpainting"}
+                <span class="px-1.5 py-0.5 rounded bg-neutral-800 border border-neutral-700/80 text-[9px] font-semibold tracking-wider text-neutral-400 uppercase">
+                  {locale.t('canvas.layer.base_badge')}
+                </span>
+              {/if}
+            </div>
             {#if resolvedImagePreviewUrl}
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div

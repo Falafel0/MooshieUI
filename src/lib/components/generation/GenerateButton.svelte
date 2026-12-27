@@ -726,61 +726,125 @@
         canvasChainCancelRequested = false;
         clearAllRegionalChainGallerySuppress();
         clearCanvasManagedPrompts();
+
+        const batchCount = Math.max(1, generation.batchSize);
+        const repeatTotal =
+          generation.repeatCount === 0
+            ? Infinity
+            : Math.max(1, generation.repeatCount);
+        const totalRuns = Number.isFinite(repeatTotal)
+          ? batchCount * repeatTotal
+          : Infinity;
+        const isMultiRun = totalRuns > 1;
+        const totalDisplay = Number.isFinite(totalRuns) ? String(totalRuns) : "∞";
+
+        canvas.inpaintBatchProgress = {
+          current: 0,
+          total: Number.isFinite(totalRuns) ? totalRuns : null,
+          active: true,
+        };
+
         try {
-          const chainOutput = await runCanvasInpaintChain({
-            width: canvas.canvasWidth,
-            height: canvas.canvasHeight,
-            baseComposite: canvasBaseComposite,
-            steps: plannedSteps,
-            baseParams,
-            isRemoteAuthUpload: generation.isNovelAi || generation.isComfyPartner,
-            isNovelAi: generation.isNovelAi,
-            controlnetLayer: canvasControlNet,
-            callbacks: {
-              submit: async (stepParams, ctx) => {
-                const result = await requestGeneration(stepParams);
-                markCanvasManagedPrompt(result.prompt_id);
-                if (ctx.total > 1 && !ctx.isFinalOutput) {
-                  suppressRegionalChainGallerySave(result.prompt_id);
-                }
-                trackGeneration(stepParams, result);
-                return { promptId: result.prompt_id, seed: result.seed };
-              },
-              onStep: ({ index, total, label }) => {
-                if (total > 1) {
-                  progress.setRegionalChainStatus(
-                    locale.t("canvas.chain_step_status", {
+          for (let runIdx = 0; runIdx < totalRuns; runIdx++) {
+            if (canvasChainCancelRequested || chainToken !== canvasChainToken) {
+              break;
+            }
+
+            canvas.inpaintBatchProgress = {
+              current: runIdx + 1,
+              total: Number.isFinite(totalRuns) ? totalRuns : null,
+              active: true,
+            };
+
+            // Force batch_size=1 per run so every generated image enters the
+            // per-result decision queue individually as soon as it finishes.
+            let runSeed = baseParams.seed;
+            if (runIdx > 0 && baseParams.seed.trim() !== "-1") {
+              try {
+                const parsed = BigInt(baseParams.seed.trim());
+                runSeed = parsed < 0n ? "-1" : (parsed + BigInt(runIdx)).toString();
+              } catch {
+                runSeed = "-1";
+              }
+            }
+            const runParams: GenerationParams = {
+              ...baseParams,
+              batch_size: 1,
+              seed: runSeed,
+            };
+
+            const batchPrefix = isMultiRun
+              ? `${runIdx + 1}/${totalDisplay}`
+              : "";
+
+            const chainOutput = await runCanvasInpaintChain({
+              width: canvas.canvasWidth,
+              height: canvas.canvasHeight,
+              baseComposite: canvasBaseComposite,
+              steps: plannedSteps,
+              baseParams: runParams,
+              isRemoteAuthUpload: generation.isNovelAi || generation.isComfyPartner,
+              isNovelAi: generation.isNovelAi,
+              controlnetLayer: canvasControlNet,
+              callbacks: {
+                submit: async (stepParams, ctx) => {
+                  const result = await requestGeneration(stepParams);
+                  markCanvasManagedPrompt(result.prompt_id);
+                  if (ctx.total > 1 && !ctx.isFinalOutput) {
+                    suppressRegionalChainGallerySave(result.prompt_id);
+                  }
+                  trackGeneration(stepParams, result);
+                  return { promptId: result.prompt_id, seed: result.seed };
+                },
+                onStep: ({ index, total, label }) => {
+                  if (total > 1) {
+                    const stepText = locale.t("canvas.chain_step_status", {
                       current: String(index + 1),
                       total: String(total),
                       label,
-                    }),
-                  );
-                } else {
-                  progress.setRegionalChainStatus(null);
-                }
+                    });
+                    progress.setRegionalChainStatus(
+                      batchPrefix
+                        ? `${locale.t("canvas.result.batch_badge", { current: String(runIdx + 1), total: totalDisplay })} · ${stepText}`
+                        : stepText,
+                    );
+                  } else if (batchPrefix) {
+                    progress.setRegionalChainStatus(
+                      locale.t("canvas.result.batch_status", {
+                        current: String(runIdx + 1),
+                        total: totalDisplay,
+                      }),
+                    );
+                  } else {
+                    progress.setRegionalChainStatus(null);
+                  }
+                },
+                onWaitingForOutput: () => {
+                  if (plannedSteps.length > 1) {
+                    progress.setRegionalChainStatus(
+                      locale.t("generation.regional.inpaint_chain_waiting"),
+                    );
+                  }
+                },
+                shouldCancel: () =>
+                  canvasChainCancelRequested || chainToken !== canvasChainToken,
               },
-              onWaitingForOutput: () => {
-                if (plannedSteps.length > 1) {
-                  progress.setRegionalChainStatus(
-                    locale.t("generation.regional.inpaint_chain_waiting"),
-                  );
-                }
-              },
-              shouldCancel: () =>
-                canvasChainCancelRequested || chainToken !== canvasChainToken,
-            },
-          });
+            });
 
-          canvas.setPendingInpaintResult({
-            fullPreviewUrl: chainOutput.fullPreviewUrl,
-            patchPreviewUrl: chainOutput.patchPreviewUrl,
-            fullUploadedName: null,
-            width: chainOutput.width,
-            height: chainOutput.height,
-            label: chainOutput.label,
-            sourceLayerIds: chainOutput.sourceLayerIds,
-            owned: true,
-          });
+            canvas.enqueueInpaintResult({
+              fullPreviewUrl: chainOutput.fullPreviewUrl,
+              patchPreviewUrl: chainOutput.patchPreviewUrl,
+              fullUploadedName: null,
+              width: chainOutput.width,
+              height: chainOutput.height,
+              label: chainOutput.label,
+              sourceLayerIds: chainOutput.sourceLayerIds,
+              owned: true,
+              seed: chainOutput.seed,
+              batchIndex: runIdx + 1,
+              batchTotal: Number.isFinite(totalRuns) ? totalRuns : undefined,
+            });
+          }
         } catch (chainError) {
           if (canvasChainCancelRequested || chainToken !== canvasChainToken) {
             console.log("[canvas] Inpaint chain cancelled");
@@ -788,9 +852,16 @@
             throw chainError;
           }
         } finally {
+          canvas.inpaintBatchProgress = {
+            current: 0,
+            total: null,
+            active: false,
+          };
           progress.setRegionalChainStatus(null);
           clearAllRegionalChainGallerySuppress();
           clearCanvasManagedPrompts();
+          canvasBaseComposite.width = 0;
+          canvasBaseComposite.height = 0;
         }
       } else if (useRegionalInpaintChain && configuredRegions > 0) {
         const chainToken = ++regionalChainToken;

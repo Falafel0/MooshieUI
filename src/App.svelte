@@ -3111,6 +3111,11 @@
   let cleanupRangeProgress: (() => void) | null = null;
 
   onMount(async () => {
+    // Flag Linux Tauri WebKitGTK app mode so expensive CSS backdrop-filters are
+    // disabled globally (they stall CPU SHM compositing when DMABUF is disabled).
+    if (isTauri && /linux/i.test(navigator.platform || navigator.userAgent)) {
+      document.documentElement.classList.add("tauri-linux");
+    }
     cleanupRangeProgress = installRangeProgressSync();
     // Start heartbeat in browser mode to keep backend alive
     startHeartbeat();

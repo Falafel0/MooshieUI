@@ -577,15 +577,42 @@ export async function uploadImage(
   });
 }
 
+function isMissingIpcCommandError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /unknown command|not found|command .* not/i.test(msg);
+}
+
 export async function uploadImageBytes(
-  imageBytes: number[],
+  imageBytes: number[] | Uint8Array,
   filename: string,
   allowLocalFallback = false,
   workerId?: number | null,
 ): Promise<{ name: string; subfolder: string; type: string }> {
   const wid = resolveWorkerArg(workerId);
+  if (isTauri) {
+    const raw = imageBytes instanceof Uint8Array ? imageBytes : new Uint8Array(imageBytes);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke("upload_image_raw", raw, {
+        headers: {
+          "x-filename": encodeURIComponent(filename),
+          "x-allow-local-fallback": allowLocalFallback ? "1" : "0",
+          ...(wid != null ? { "x-worker-id": String(wid) } : {}),
+        },
+      });
+    } catch (err) {
+      if (!isMissingIpcCommandError(err)) throw err;
+      // Fallback for older desktop binaries without upload_image_raw
+      return ipcInvoke("upload_image_bytes", {
+        imageBytes: Array.from(raw),
+        filename,
+        allowLocalFallback,
+        ...(wid != null ? { workerId: wid } : {}),
+      });
+    }
+  }
   return ipcInvoke("upload_image_bytes", {
-    imageBytes,
+    imageBytes: imageBytes instanceof Uint8Array ? Array.from(imageBytes) : imageBytes,
     filename,
     allowLocalFallback,
     ...(wid != null ? { workerId: wid } : {}),
@@ -1242,6 +1269,26 @@ export async function copyGalleryFileTo(filename: string, destPath: string): Pro
 /** Read a file from the temp_images directory by filename (no path traversal). */
 export async function readTempImage(filename: string): Promise<number[]> {
   return ipcInvoke("read_temp_image", { filename });
+}
+
+/**
+ * Fast binary variant of `readTempImage`: returns a `Uint8Array` directly via
+ * Tauri's raw `Response` IPC channel in App Mode (eliminating multi-MB JSON
+ * integer-array parsing freezes on Linux WebKitGTK).
+ */
+export async function readTempImageBytes(filename: string): Promise<Uint8Array> {
+  if (isTauri) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const buf = await invoke<ArrayBuffer>("read_temp_image_raw", { filename });
+      return new Uint8Array(buf);
+    } catch (err) {
+      if (!isMissingIpcCommandError(err)) throw err;
+      // Fallback for older desktop binaries
+    }
+  }
+  const bytes = await readTempImage(filename);
+  return new Uint8Array(bytes);
 }
 
 

@@ -14,6 +14,12 @@
     getPresetPreprocessor,
   } from "../../../config/controlnet-presets.js";
   import { CONTROLNET_PREPROCESSOR_OPTIONS } from "../../../utils/controlnetIntents.js";
+  import { readClipboardImageSafe, uploadImageBytes } from "../../../utils/api.js";
+  import {
+    MAX_INPUT_PIXELS_INPAINT,
+    normalizeGenerationInputBytes,
+  } from "../../../utils/editImagePreparation.js";
+  import { gallery } from "../../../stores/gallery.svelte.js";
 
   interface Props {
     layer: CanvasLayer;
@@ -23,11 +29,15 @@
   let isRenaming = $state(false);
   let renameValue = $state("");
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let baseBusy = $state(false);
 
   const isBase = $derived(Boolean(layer.rasterSettings?.isBase));
   const isActive = $derived(canvas.activeLayerId === layer.id);
   const isSettingsOpen = $derived(canvas.expandedLayerSettingsId === layer.id);
-  const thumb = $derived(canvas.layerThumbnails[layer.id]);
+  const thumb = $derived(
+    canvas.layerThumbnails[layer.id] ||
+      (isBase ? (layer.rasterSettings?.imageUrl ?? canvas.baseImageUrl ?? "") : ""),
+  );
   const canDelete = $derived(canvas.canDeleteLayer(layer.id));
   const canMergeDown = $derived(canvas.canMergeLayerDown(layer.id));
 
@@ -78,11 +88,66 @@
     fileInputEl?.click();
   }
 
+  async function applyBaseImageBytes(bytes: number[] | Uint8Array, filename: string) {
+    baseBusy = true;
+    try {
+      const normalized = await normalizeGenerationInputBytes(
+        bytes instanceof Uint8Array ? Array.from(bytes) : bytes,
+        filename,
+        MAX_INPUT_PIXELS_INPAINT,
+      );
+      const response = await uploadImageBytes(
+        normalized.bytes,
+        normalized.filename,
+        generation.isNovelAi || generation.isComfyPartner,
+      );
+      generation.width = normalized.width;
+      generation.height = normalized.height;
+      canvas.setBaseLayerImage({
+        previewUrl: normalized.previewUrl,
+        uploadedInputName: response.name,
+        width: normalized.width,
+        height: normalized.height,
+        preserveLayers: true,
+        markAsOriginal: true,
+      });
+    } catch (err) {
+      console.error("Failed to update Base Image:", err);
+      gallery.showToast(locale.t("generation.toast.failed_drop"), "error");
+    } finally {
+      baseBusy = false;
+    }
+  }
+
+  async function handleBasePaste() {
+    try {
+      const bytes = await readClipboardImageSafe();
+      if (!bytes || bytes.length === 0) return;
+      await applyBaseImageBytes(bytes, "base_image.png");
+    } catch (err) {
+      console.error("Failed to paste Base Image:", err);
+    }
+  }
+
+  function handleBaseClear() {
+    canvas.setBaseLayerImage({
+      previewUrl: null,
+      uploadedInputName: null,
+      markAsOriginal: true,
+    });
+  }
+
   async function handleImportFile(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = "";
     if (!file || !file.type.startsWith("image/")) return;
+
+    if (isBase) {
+      const buf = await file.arrayBuffer();
+      await applyBaseImageBytes(new Uint8Array(buf), file.name || "base_image.png");
+      return;
+    }
 
     const reader = new FileReader();
     reader.onload = () => {
@@ -136,10 +201,10 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="group rounded-md transition-colors cursor-pointer border
+  class="group rounded-lg transition-colors cursor-pointer border
     {isActive
-      ? 'bg-neutral-800/70 border-indigo-500/50'
-      : 'border-transparent hover:bg-neutral-800/40'}"
+      ? 'bg-neutral-800/80 border-indigo-500/60'
+      : 'bg-neutral-900/40 border-neutral-800/70 hover:bg-neutral-800/50 hover:border-neutral-700/80'}"
   onclick={() => canvas.setActiveLayer(layer.id)}
   ondblclick={startRename}
 >
@@ -941,7 +1006,37 @@
             </button>
           </div>
         {:else}
-          <p class="text-[10px] text-neutral-500">{locale.t("canvas.layer.base_locked_tip")}</p>
+          <div class="space-y-1.5 pt-0.5">
+            <p class="text-[10px] text-neutral-500">{locale.t("canvas.layer.base_locked_tip")}</p>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                disabled={baseBusy}
+                onclick={triggerImportImage}
+                class="flex-1 px-2 py-1 rounded-md border border-neutral-700 bg-neutral-800/60 text-[10px] text-neutral-200 hover:border-indigo-500 hover:text-indigo-200 transition-colors disabled:opacity-50"
+              >
+                {locale.t("canvas.base.replace")}
+              </button>
+              <button
+                type="button"
+                disabled={baseBusy}
+                onclick={handleBasePaste}
+                class="px-2 py-1 rounded-md border border-neutral-700 bg-neutral-800/60 text-[10px] text-neutral-200 hover:border-emerald-500 hover:text-emerald-200 transition-colors disabled:opacity-50"
+              >
+                {locale.t("canvas.base.paste")}
+              </button>
+              {#if rs.imageUrl || canvas.baseImageUrl}
+                <button
+                  type="button"
+                  disabled={baseBusy}
+                  onclick={handleBaseClear}
+                  class="px-2 py-1 rounded-md border border-neutral-700 bg-neutral-800/60 text-[10px] text-neutral-300 hover:border-red-500 hover:text-red-300 transition-colors disabled:opacity-50"
+                >
+                  {locale.t("canvas.base.clear")}
+                </button>
+              {/if}
+            </div>
+          </div>
         {/if}
       {/if}
     </div>

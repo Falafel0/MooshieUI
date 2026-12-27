@@ -392,6 +392,68 @@ pub async fn upload_image(
 }
 
 #[cfg(feature = "desktop")]
+fn percent_decode_header(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Binary IPC variant of `upload_image_bytes` — receives raw image bytes
+/// directly via `tauri::ipc::Request` instead of a multi-million-element JSON
+/// integer array, eliminating WebKitGTK IPC freezes on large canvases.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn upload_image_raw(
+    state: State<'_, Arc<AppState>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<UploadResponse, AppError> {
+    let image_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => return Err(AppError::Other("Expected raw binary image body".to_string())),
+    };
+    let headers = request.headers();
+    let filename = headers
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode_header)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "upload.png".to_string());
+    let allow_local_fallback = headers
+        .get("x-allow-local-fallback")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let worker_id = headers
+        .get("x-worker-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok());
+
+    state
+        .upload_image_from_bytes_with_fallback_for_worker(
+            image_bytes,
+            filename,
+            allow_local_fallback,
+            worker_id,
+        )
+        .await
+}
+
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn upload_image_bytes(
     state: State<'_, Arc<AppState>>,
@@ -2805,6 +2867,16 @@ pub async fn read_temp_image(filename: String) -> Result<Vec<u8>, AppError> {
     // Reuse the same path-traversal guard from temp_images::load.
     crate::temp_images::load(&filename)
         .ok_or_else(|| AppError::Other(format!("Temp image not found: {}", filename)))
+}
+
+/// Binary IPC variant of `read_temp_image` — returns raw bytes directly via
+/// `tauri::ipc::Response` without JSON integer-array serialization.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn read_temp_image_raw(filename: String) -> Result<tauri::ipc::Response, AppError> {
+    let bytes = crate::temp_images::load(&filename)
+        .ok_or_else(|| AppError::Other(format!("Temp image not found: {}", filename)))?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

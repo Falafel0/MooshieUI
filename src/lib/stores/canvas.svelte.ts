@@ -27,7 +27,7 @@ export type RasterBlendMode =
   | "lighten"
   | "color";
 
-export type InpaintAcceptMode = "patch" | "raster";
+export type InpaintAcceptMode = "patch" | "raster" | "replace_base";
 
 export interface Sam3PointEntry {
   x: number;
@@ -126,6 +126,9 @@ export interface InpaintResultCandidate {
   createdAt: number;
   sourceLayerIds: string[];
   owned: boolean;
+  seed?: string;
+  batchIndex?: number;
+  batchTotal?: number;
 }
 
 export interface InpaintBaseSnapshot {
@@ -346,10 +349,16 @@ class CanvasStore {
   inpaintBaseHistory = $state<InpaintBaseSnapshot[]>([]);
   pendingMaskRestoreUrl = $state<string | null>(null);
 
-  // Result Accept / Defer / Clear state
-  pendingResult = $state<InpaintResultCandidate | null>(null);
-  deferredResults = $state<InpaintResultCandidate[]>([]);
-  previewingDeferredId = $state<string | null>(null);
+  // Result Accept / Defer / Clear state — single ordered queue supporting batch & sequence
+  resultQueue = $state<InpaintResultCandidate[]>([]);
+  activeResultId = $state<string | null>(null);
+  previewOpacity = $state(1);
+  previewMode = $state<"full" | "patch">("full");
+  inpaintBatchProgress = $state<{ current: number; total: number | null; active: boolean }>({
+    current: 0,
+    total: null,
+    active: false,
+  });
   compareOriginal = $state(false);
   preferredAcceptMode = $state<InpaintAcceptMode>("patch");
   maskEditedSinceResult = $state(false);
@@ -549,16 +558,42 @@ class CanvasStore {
     return Math.round(this.viewport.zoom * 100);
   }
 
-  get activePreviewResult(): InpaintResultCandidate | null {
-    if (this.previewingDeferredId) {
-      const found = this.deferredResults.find((r) => r.id === this.previewingDeferredId);
-      if (found) return found;
+  get baseImageUrl(): string | null {
+    return this.baseLayer?.rasterSettings?.imageUrl ?? this.referenceImageUrl ?? null;
+  }
+
+  get pendingResult(): InpaintResultCandidate | null {
+    if (this.resultQueue.length === 0) return null;
+    if (this.activeResultId) {
+      return this.resultQueue.find((r) => r.id === this.activeResultId) ?? null;
     }
+    return null;
+  }
+
+  get deferredResults(): InpaintResultCandidate[] {
+    const activeId = this.pendingResult?.id ?? null;
+    return this.resultQueue.filter((r) => r.id !== activeId);
+  }
+
+  get previewingDeferredId(): string | null {
+    return null;
+  }
+
+  get activePreviewResult(): InpaintResultCandidate | null {
     return this.pendingResult;
   }
 
+  get activePreviewUrl(): string | null {
+    const active = this.activePreviewResult;
+    if (!active) return null;
+    if (this.previewMode === "patch" && active.patchPreviewUrl) {
+      return active.patchPreviewUrl;
+    }
+    return active.fullPreviewUrl;
+  }
+
   get pendingResultPreviewUrl(): string | null {
-    return this.activePreviewResult?.fullPreviewUrl ?? null;
+    return this.activePreviewUrl;
   }
 
   get canApplyInpaintResult(): boolean {
@@ -566,7 +601,7 @@ class CanvasStore {
   }
 
   get hasActiveOrDeferredResults(): boolean {
-    return this.pendingResult !== null || this.deferredResults.length > 0;
+    return this.resultQueue.length > 0;
   }
 
   // Colors
@@ -636,23 +671,119 @@ class CanvasStore {
   }
 
   private clearPendingInpaintResult() {
-    this.revokeCandidateUrls(this.pendingResult);
-    this.pendingResult = null;
-    if (this.previewingDeferredId && !this.deferredResults.some((r) => r.id === this.previewingDeferredId)) {
-      this.previewingDeferredId = null;
+    this.discardInpaintResult(this.activeResultId ?? undefined);
+  }
+
+  clearAllResults() {
+    for (const item of this.resultQueue) {
+      this.revokeCandidateUrls(item);
     }
+    this.resultQueue = [];
+    this.activeResultId = null;
     this.compareOriginal = false;
     this.maskEditedSinceResult = false;
   }
 
-  private clearAllResults() {
-    this.clearPendingInpaintResult();
-    for (const item of this.deferredResults) {
-      this.revokeCandidateUrls(item);
+  /**
+   * Single source of truth for Input Image == Base Image.
+   * Updates the locked Base Image layer, thumbnail, and `generation.inputImage`
+   * together without wiping masks, regions, ControlNet, or other raster layers.
+   */
+  setBaseLayerImage(opts: {
+    previewUrl: string | null;
+    uploadedInputName: string | null;
+    width?: number;
+    height?: number;
+    preserveLayers?: boolean;
+    markAsOriginal?: boolean;
+  }) {
+    const nextUrl = opts.previewUrl;
+    const nextName = opts.uploadedInputName;
+    const preserveLayers = opts.preserveLayers !== false;
+
+    if (!nextUrl) {
+      this.referenceImageUrl = null;
+      generation.inputImage = null;
+      if (opts.markAsOriginal !== false) {
+        this.originalInpaintInputImageName = null;
+        this.originalInpaintWidth = null;
+        this.originalInpaintHeight = null;
+      }
+      const base = this.baseLayer;
+      if (base) {
+        this.updateRasterSettings(base.id, {
+          imageUrl: null,
+          uploadedInputName: null,
+        });
+        this.clearLayerThumbnail(base.id);
+        const kLayer = this._stageRef?.getLayers?.().find((l: any) => l.id?.() === base.id);
+        if (kLayer) {
+          kLayer.destroyChildren?.();
+          kLayer.batchDraw?.();
+        }
+      }
+      return;
     }
-    this.deferredResults = [];
-    this.previewingDeferredId = null;
-    this.compareOriginal = false;
+
+    const w = opts.width ?? this.canvasWidth;
+    const h = opts.height ?? this.canvasHeight;
+
+    this.referenceImageUrl = nextUrl;
+    generation.inputImage = nextName;
+    if (opts.markAsOriginal !== false) {
+      this.originalInpaintInputImageName = nextName;
+      this.originalInpaintWidth = w;
+      this.originalInpaintHeight = h;
+    }
+
+    if (this.layers.length === 0 || !preserveLayers) {
+      this.initCanvas(w, h, {
+        previewUrl: nextUrl,
+        uploadedInputName: nextName,
+      });
+      const createdBase = this.baseLayer;
+      if (createdBase) this.setLayerThumbnail(createdBase.id, nextUrl);
+      return;
+    }
+
+    let base = this.baseLayer;
+    if (!base) {
+      // Ensure a locked Base layer sits at the very bottom (order 0)
+      this.layers = this.layers.map((l) => ({ ...l, order: l.order + 1 }));
+      const baseId = genLayerId();
+      base = {
+        id: baseId,
+        name: locale.t("canvas.layer.base_image"),
+        type: "raster",
+        visible: true,
+        opacity: 1,
+        locked: true,
+        order: 0,
+        rasterSettings: {
+          blendMode: "source-over",
+          isBase: true,
+          origin: "base",
+          imageUrl: nextUrl,
+          uploadedInputName: nextName,
+        },
+      };
+      this.layers = [base, ...this.layers];
+    } else {
+      this.updateRasterSettings(base.id, {
+        imageUrl: nextUrl,
+        uploadedInputName: nextName,
+      });
+    }
+
+    if (w !== this.canvasWidth || h !== this.canvasHeight) {
+      this.canvasWidth = w;
+      this.canvasHeight = h;
+      this.boundingBox = { x: 0, y: 0, width: w, height: h, locked: false };
+    }
+
+    // Populate thumbnail immediately so Base Image never renders as an empty checkerboard
+    this.setLayerThumbnail(base.id, nextUrl);
+    this.queueLayerHydration(base.id, nextUrl, true);
   }
 
   setInpaintOriginalSource(
@@ -662,6 +793,7 @@ class CanvasStore {
       height: number;
       uploadedInputName: string | null;
     } | null,
+    opts?: { preserveLayers?: boolean },
   ) {
     this.cleanInpaintInputImageName = null;
     this.clearPreparedInpaintOverride();
@@ -670,30 +802,29 @@ class CanvasStore {
     this.inpaintSourceVersion += 1;
 
     if (!source) {
-      this.originalInpaintInputImageName = null;
-      this.originalInpaintWidth = null;
-      this.originalInpaintHeight = null;
-      this.referenceImageUrl = null;
+      this.setBaseLayerImage({
+        previewUrl: null,
+        uploadedInputName: null,
+        markAsOriginal: true,
+      });
       return;
     }
 
-    this.referenceImageUrl = source.previewUrl;
-    this.originalInpaintInputImageName = source.uploadedInputName;
-    this.originalInpaintWidth = source.width;
-    this.originalInpaintHeight = source.height;
-    generation.inputImage = source.uploadedInputName;
     generation.width = source.width;
     generation.height = source.height;
-    this.clearMask();
-    this.initCanvas(source.width, source.height, {
+    this.setBaseLayerImage({
       previewUrl: source.previewUrl,
       uploadedInputName: source.uploadedInputName,
+      width: source.width,
+      height: source.height,
+      preserveLayers: opts?.preserveLayers ?? (this.layers.length > 0 && this.canvasWidth === source.width && this.canvasHeight === source.height),
+      markAsOriginal: true,
     });
   }
 
   /**
    * Hydrate the locked Base layer from the current input image without wiping
-   * existing masks/regions/controlnets when dimensions already match.
+   * existing masks/regions/controlnets.
    */
   ensureBaseLayerFromCurrentInput(
     previewUrl: string,
@@ -701,28 +832,26 @@ class CanvasStore {
     height: number,
     uploadedInputName: string | null,
   ) {
+    const base = this.baseLayer;
     if (
-      this.layers.length > 0 &&
+      base &&
+      base.rasterSettings?.imageUrl === previewUrl &&
+      base.rasterSettings?.uploadedInputName === uploadedInputName &&
       this.canvasWidth === width &&
-      this.canvasHeight === height &&
-      this.baseLayer
+      this.canvasHeight === height
     ) {
-      this.referenceImageUrl = previewUrl;
-      this.originalInpaintInputImageName = uploadedInputName;
-      this.originalInpaintWidth = width;
-      this.originalInpaintHeight = height;
-      this.updateRasterSettings(this.baseLayer.id, {
-        imageUrl: previewUrl,
-        uploadedInputName,
-      });
-      this.queueLayerHydration(this.baseLayer.id, previewUrl, true);
+      if (!this.layerThumbnails[base.id]) {
+        this.setLayerThumbnail(base.id, previewUrl);
+      }
       return;
     }
-    this.setInpaintOriginalSource({
+    this.setBaseLayerImage({
       previewUrl,
+      uploadedInputName,
       width,
       height,
-      uploadedInputName,
+      preserveLayers: true,
+      markAsOriginal: true,
     });
   }
 
@@ -734,39 +863,79 @@ class CanvasStore {
     owned: boolean;
   }) {
     this.cleanInpaintInputImageName = null;
-    this.clearPendingInpaintResult();
-    const outgoingMask = this.snapshotInpaintMask();
+    const outgoingPreview = this.preparedInpaintPreviewUrl ?? this.baseImageUrl;
     this.inpaintBaseHistory = [
       ...this.inpaintBaseHistory,
       {
-        previewUrl: this.preparedInpaintPreviewUrl ?? this.referenceImageUrl,
+        previewUrl: outgoingPreview,
         uploadedInputName: generation.inputImage,
-        width: generation.width,
-        height: generation.height,
-        maskSnapshotUrl: outgoingMask,
+        width: this.canvasWidth,
+        height: this.canvasHeight,
+        maskSnapshotUrl: null,
         owned: this.preparedInpaintPreviewUrl ? this.preparedInpaintOwned : false,
       },
     ];
 
     this.preparedInpaintPreviewUrl = source.previewUrl;
     this.preparedInpaintOwned = source.owned;
-    generation.inputImage = source.uploadedInputName;
     generation.width = source.width;
     generation.height = source.height;
-
-    this.persistedMaskPreviewUrl = null;
-    this.initCanvas(source.width, source.height, {
+    this.setBaseLayerImage({
       previewUrl: source.previewUrl,
       uploadedInputName: source.uploadedInputName,
+      width: source.width,
+      height: source.height,
+      preserveLayers: true,
+      markAsOriginal: false,
     });
-    this.pendingMaskRestoreUrl = outgoingMask;
   }
 
   /**
-   * Store a newly generated inpaint result for preview. Accepts either the full
-   * `InpaintResultCandidate` (with both full stitched preview and isolated patch)
-   * or the legacy App.svelte payload. Never clears layers or layer settings.
+   * Append a newly generated inpaint result to the ordered review queue so
+   * batches and sequential runs NEVER overwrite previous unreviewed results.
    */
+  enqueueInpaintResult(
+    source:
+      | Omit<InpaintResultCandidate, "id" | "createdAt">
+      | {
+          previewUrl: string;
+          width: number;
+          height: number;
+          uploadedInputName: string | null;
+          owned: boolean;
+        },
+  ): InpaintResultCandidate {
+    const candidate: InpaintResultCandidate =
+      "fullPreviewUrl" in source
+        ? {
+            ...source,
+            id: genResultId(),
+            createdAt: Date.now(),
+          }
+        : {
+            id: genResultId(),
+            fullPreviewUrl: source.previewUrl,
+            patchPreviewUrl: null,
+            fullUploadedName: source.uploadedInputName,
+            width: source.width,
+            height: source.height,
+            label: locale.t("canvas.inpaint_result_ready"),
+            createdAt: Date.now(),
+            sourceLayerIds: [],
+            owned: source.owned,
+          };
+
+    this.resultQueue = [...this.resultQueue, candidate];
+    // Auto-select only if user isn't currently inspecting another candidate
+    if (!this.activeResultId || !this.resultQueue.some((r) => r.id === this.activeResultId)) {
+      this.activeResultId = candidate.id;
+      this.compareOriginal = false;
+      this.maskEditedSinceResult = false;
+    }
+    return candidate;
+  }
+
+  /** Backwards-compatible alias — preserves existing queued candidates instead of overwriting. */
   setPendingInpaintResult(
     source:
       | Omit<InpaintResultCandidate, "id" | "createdAt">
@@ -778,48 +947,84 @@ class CanvasStore {
           owned: boolean;
         },
   ) {
-    this.clearPendingInpaintResult();
-    if ("fullPreviewUrl" in source) {
-      this.pendingResult = {
-        ...source,
-        id: genResultId(),
-        createdAt: Date.now(),
-      };
-    } else {
-      this.pendingResult = {
-        id: genResultId(),
-        fullPreviewUrl: source.previewUrl,
-        patchPreviewUrl: null,
-        fullUploadedName: source.uploadedInputName,
-        width: source.width,
-        height: source.height,
-        label: locale.t("canvas.inpaint_result_ready"),
-        createdAt: Date.now(),
-        sourceLayerIds: [],
-        owned: source.owned,
-      };
-    }
-    this.previewingDeferredId = null;
+    this.enqueueInpaintResult(source);
+  }
+
+  selectInpaintResult(id: string | null) {
+    if (id && !this.resultQueue.some((r) => r.id === id)) return;
+    this.activeResultId = id;
     this.compareOriginal = false;
     this.maskEditedSinceResult = false;
   }
 
+  selectNextInpaintResult() {
+    if (this.resultQueue.length === 0) return;
+    const idx = this.resultQueue.findIndex((r) => r.id === this.activeResultId);
+    const nextIdx = idx < 0 ? 0 : (idx + 1) % this.resultQueue.length;
+    this.selectInpaintResult(this.resultQueue[nextIdx].id);
+  }
+
+  selectPrevInpaintResult() {
+    if (this.resultQueue.length === 0) return;
+    const idx = this.resultQueue.findIndex((r) => r.id === this.activeResultId);
+    const prevIdx =
+      idx < 0
+        ? this.resultQueue.length - 1
+        : (idx - 1 + this.resultQueue.length) % this.resultQueue.length;
+    this.selectInpaintResult(this.resultQueue[prevIdx].id);
+  }
+
   /**
-   * Accept the pending (or selected deferred) inpaint result as either a
-   * transparent change-region raster layer (`"patch"`) or a full raster layer
-   * (`"raster"`), preserving all existing layers and per-layer settings.
+   * Accept the active (or specified) inpaint result as a transparent patch layer
+   * (`"patch"`), a full raster layer (`"raster"`), or by replacing the locked
+   * Base Image layer (`"replace_base"`, undoable via `undoInpaintBase()`).
+   * Always preserves all masks, regions, ControlNet, and other layers.
    */
   acceptInpaintResult(
     mode: InpaintAcceptMode = this.preferredAcceptMode,
     candidateId?: string,
   ): string | null {
-    const target = candidateId
-      ? (this.deferredResults.find((r) => r.id === candidateId) ??
-          (this.pendingResult?.id === candidateId ? this.pendingResult : null))
-      : this.activePreviewResult;
+    const targetId = candidateId ?? this.activeResultId;
+    const targetIdx = this.resultQueue.findIndex((r) => r.id === targetId);
+    const target = targetIdx >= 0 ? this.resultQueue[targetIdx] : this.activePreviewResult;
     if (!target) return null;
 
+    const removedIndex = this.resultQueue.findIndex((r) => r.id === target.id);
     this.preferredAcceptMode = mode;
+
+    if (mode === "replace_base") {
+      const prevUrl = this.preparedInpaintPreviewUrl ?? this.baseImageUrl;
+      this.inpaintBaseHistory = [
+        ...this.inpaintBaseHistory,
+        {
+          previewUrl: prevUrl,
+          uploadedInputName: generation.inputImage,
+          width: this.canvasWidth,
+          height: this.canvasHeight,
+          maskSnapshotUrl: null,
+          owned: this.preparedInpaintPreviewUrl ? this.preparedInpaintOwned : false,
+        },
+      ];
+
+      if (target.owned) {
+        this.trackOwnedUrl(target.fullPreviewUrl);
+        this.revokeCandidateUrls(target, target.fullPreviewUrl);
+      }
+
+      this.preparedInpaintPreviewUrl = target.fullPreviewUrl;
+      this.preparedInpaintOwned = target.owned;
+      this.setBaseLayerImage({
+        previewUrl: target.fullPreviewUrl,
+        uploadedInputName: target.fullUploadedName ?? generation.inputImage,
+        width: target.width,
+        height: target.height,
+        preserveLayers: true,
+        markAsOriginal: false,
+      });
+
+      this.removeCandidateAndAdvance(target.id, removedIndex);
+      return this.baseLayer?.id ?? null;
+    }
 
     const usePatch = mode === "patch" && !!target.patchPreviewUrl;
     const chosenUrl = usePatch ? target.patchPreviewUrl! : target.fullPreviewUrl;
@@ -866,20 +1071,23 @@ class CanvasStore {
     };
 
     this.layers = [...this.layers, newLayer];
+    this.setLayerThumbnail(newId, chosenUrl);
     this.queueLayerHydration(newId, chosenUrl, true);
+    this.removeCandidateAndAdvance(target.id, removedIndex);
+    return newId;
+  }
 
-    if (this.pendingResult?.id === target.id) {
-      this.pendingResult = null;
-    } else {
-      this.deferredResults = this.deferredResults.filter((r) => r.id !== target.id);
-      if (this.previewingDeferredId === target.id) {
-        this.previewingDeferredId = null;
-      }
+  private removeCandidateAndAdvance(removedId: string, removedIndex: number) {
+    const nextQueue = this.resultQueue.filter((r) => r.id !== removedId);
+    this.resultQueue = nextQueue;
+    if (nextQueue.length === 0) {
+      this.activeResultId = null;
+    } else if (this.activeResultId === removedId) {
+      const nextIdx = Math.min(Math.max(0, removedIndex), nextQueue.length - 1);
+      this.activeResultId = nextQueue[nextIdx].id;
     }
-
     this.compareOriginal = false;
     this.maskEditedSinceResult = false;
-    return newId;
   }
 
   /** Legacy alias kept for existing UI/keyboard callers. */
@@ -887,47 +1095,48 @@ class CanvasStore {
     this.acceptInpaintResult(this.preferredAcceptMode);
   }
 
-  /** Move the current pending result into the deferred results tray without discarding it. */
+  /** Keep the active candidate in the queue and move to the next one (or close preview if only 1). */
   deferInpaintResult() {
-    if (!this.pendingResult) return;
-    const candidate = this.pendingResult;
-    this.pendingResult = null;
-    this.deferredResults = [...this.deferredResults, candidate];
-    this.previewingDeferredId = null;
-    this.compareOriginal = false;
-    this.maskEditedSinceResult = false;
+    if (this.resultQueue.length <= 1) {
+      this.activeResultId = null;
+      this.compareOriginal = false;
+      this.maskEditedSinceResult = false;
+      return;
+    }
+    this.selectNextInpaintResult();
   }
 
-  /** Toggle canvas preview of a specific deferred result (pass null to return to normal/pending). */
+  /** Preview a specific candidate from the queue. */
   previewDeferredResult(id: string | null) {
-    if (id && !this.deferredResults.some((r) => r.id === id)) return;
-    this.previewingDeferredId = this.previewingDeferredId === id ? null : id;
-    this.compareOriginal = false;
+    this.selectInpaintResult(id);
   }
 
-  /** Discard only the current un-accepted pending result; keep layers, settings, and deferred tray intact. */
+  /** Discard a single candidate from the queue (never touches any layers). */
+  discardInpaintResult(candidateId?: string) {
+    const targetId = candidateId ?? this.activeResultId;
+    if (!targetId) return;
+    const idx = this.resultQueue.findIndex((r) => r.id === targetId);
+    if (idx < 0) return;
+    this.revokeCandidateUrls(this.resultQueue[idx]);
+    this.removeCandidateAndAdvance(targetId, idx);
+  }
+
+  /** Discard only the current active candidate; keep layers and other candidates intact. */
   discardPendingResult() {
-    this.clearPendingInpaintResult();
+    this.discardInpaintResult(this.activeResultId ?? undefined);
   }
 
   removeDeferredResult(id: string) {
-    const target = this.deferredResults.find((r) => r.id === id);
-    if (!target) return;
-    this.revokeCandidateUrls(target);
-    this.deferredResults = this.deferredResults.filter((r) => r.id !== id);
-    if (this.previewingDeferredId === id) {
-      this.previewingDeferredId = null;
-      this.compareOriginal = false;
-    }
+    this.discardInpaintResult(id);
+  }
+
+  /** Discard all unaccepted candidates in the queue; never touches any layers. */
+  discardAllInpaintResults() {
+    this.clearAllResults();
   }
 
   clearDeferredResults() {
-    for (const item of this.deferredResults) {
-      this.revokeCandidateUrls(item);
-    }
-    this.deferredResults = [];
-    this.previewingDeferredId = null;
-    this.compareOriginal = false;
+    this.clearAllResults();
   }
 
   toggleCompareOriginal() {
@@ -950,21 +1159,33 @@ class CanvasStore {
     );
   }
 
+  /**
+   * Revert ONLY the Base Image back to the original source image without
+   * clearing masks, regions, ControlNet, or any other user layers.
+   */
   restoreOriginalInpaintSource() {
-    if (!this.originalInpaintInputImageName || this.originalInpaintWidth == null || this.originalInpaintHeight == null) {
+    const originalUrl = this.inpaintBaseHistory[0]?.previewUrl ?? this.referenceImageUrl;
+    const originalName = this.originalInpaintInputImageName ?? this.inpaintBaseHistory[0]?.uploadedInputName ?? null;
+    const originalW = this.originalInpaintWidth ?? this.inpaintBaseHistory[0]?.width ?? this.canvasWidth;
+    const originalH = this.originalInpaintHeight ?? this.inpaintBaseHistory[0]?.height ?? this.canvasHeight;
+    if (!originalUrl) {
+      this.clearAllResults();
+      this.clearPreparedInpaintOverride();
+      this.clearInpaintBaseHistory();
       return;
     }
     this.cleanInpaintInputImageName = null;
     this.clearPreparedInpaintOverride();
-    this.clearAllResults();
     this.clearInpaintBaseHistory();
-    generation.inputImage = this.originalInpaintInputImageName;
-    generation.width = this.originalInpaintWidth;
-    generation.height = this.originalInpaintHeight;
-    this.clearMask();
-    this.initCanvas(this.originalInpaintWidth, this.originalInpaintHeight, {
-      previewUrl: this.referenceImageUrl ?? "",
-      uploadedInputName: this.originalInpaintInputImageName,
+    generation.width = originalW;
+    generation.height = originalH;
+    this.setBaseLayerImage({
+      previewUrl: originalUrl,
+      uploadedInputName: originalName,
+      width: originalW,
+      height: originalH,
+      preserveLayers: true,
+      markAsOriginal: true,
     });
   }
 
@@ -988,19 +1209,19 @@ class CanvasStore {
     this.inpaintBaseHistory = [];
   }
 
+  /** Undo the most recent Base Image replacement without touching any other layers. */
   undoInpaintBase() {
     if (!this.inpaintBaseHistory.length) return;
     this.cleanInpaintInputImageName = null;
-    this.clearPendingInpaintResult();
 
     const entry = this.inpaintBaseHistory[this.inpaintBaseHistory.length - 1];
     this.inpaintBaseHistory = this.inpaintBaseHistory.slice(0, -1);
 
     if (this.preparedInpaintOwned && this.preparedInpaintPreviewUrl) {
-      URL.revokeObjectURL(this.preparedInpaintPreviewUrl);
+      this.revokeOwnedUrl(this.preparedInpaintPreviewUrl);
     }
 
-    if (entry.previewUrl && entry.previewUrl === this.referenceImageUrl) {
+    if (entry.previewUrl && entry.previewUrl === this.referenceImageUrl && this.inpaintBaseHistory.length === 0) {
       this.preparedInpaintPreviewUrl = null;
       this.preparedInpaintOwned = false;
     } else {
@@ -1008,16 +1229,16 @@ class CanvasStore {
       this.preparedInpaintOwned = entry.owned;
     }
 
-    generation.inputImage = entry.uploadedInputName;
     generation.width = entry.width;
     generation.height = entry.height;
-
-    this.persistedMaskPreviewUrl = null;
-    this.initCanvas(entry.width, entry.height, {
-      previewUrl: entry.previewUrl ?? this.referenceImageUrl ?? "",
+    this.setBaseLayerImage({
+      previewUrl: entry.previewUrl,
       uploadedInputName: entry.uploadedInputName,
+      width: entry.width,
+      height: entry.height,
+      preserveLayers: true,
+      markAsOriginal: false,
     });
-    this.pendingMaskRestoreUrl = entry.maskSnapshotUrl;
   }
 
   get canUndoInpaintBase(): boolean {
@@ -1031,27 +1252,31 @@ class CanvasStore {
     return this.currentStagingImage;
   }
 
+  /** True ONLY when there is an actual staged image or base override to clear — never for a normal Base Image. */
   get hasResettableInpaintSource(): boolean {
-    return generation.mode === "inpainting" && !!this.referenceImageUrl && !!this.originalInpaintInputImageName;
+    return (
+      generation.mode === "inpainting" &&
+      (Boolean(this.preparedInpaintPreviewUrl) ||
+        this.inpaintBaseHistory.length > 0 ||
+        this.stagingImages.length > 0)
+    );
   }
 
   get resettableInpaintPreviewImage(): string | null {
     if (generation.mode === "inpainting") {
-      return this.preparedInpaintPreviewUrl ?? this.referenceImageUrl;
+      return this.preparedInpaintPreviewUrl ?? this.baseImageUrl;
     }
     return this.currentStagingImage;
   }
 
+  /** Clear ONLY staged/queued generated items — NEVER wipes user layers or masks. */
   clearPreparedInputs() {
-    if (generation.mode === "inpainting" && this.hasResettableInpaintSource) {
-      this.restoreOriginalInpaintSource();
-      return;
-    }
     this.clearStaging();
+    this.clearAllResults();
   }
 
   dismissPreparedInput() {
-    if (generation.mode === "inpainting" && this.currentPreparedInputImage) {
+    if (generation.mode === "inpainting" && this.preparedInpaintPreviewUrl) {
       this.restoreOriginalInpaintSource();
       return;
     }
