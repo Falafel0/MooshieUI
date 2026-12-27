@@ -40,6 +40,53 @@
 
   // Konva layers keyed by canvas layer ID
   let konvaLayers = new Map<string, Konva.Layer>();
+  let clippedDims = { w: 0, h: 0 };
+
+  function mapBlendModeToCss(blendMode: string | undefined): string {
+    switch (blendMode) {
+      case "multiply":
+      case "screen":
+      case "overlay":
+      case "soft-light":
+      case "darken":
+      case "lighten":
+      case "color":
+        return blendMode;
+      default:
+        return "normal";
+    }
+  }
+
+  /**
+   * Apply layer opacity and blend mode directly to the Konva layer's DOM canvas.
+   * Keeping Konva's internal layer opacity at 1 lets overlapping mask/region
+   * strokes composite solidly with zero dark blotches, and lets eraser strokes
+   * (`destination-out`) punch cleanly through the layer.
+   */
+  function applyLayerCanvasStyle(kLayer: Konva.Layer, layer: (typeof canvas.layers)[number]) {
+    const el = (kLayer.getCanvas() as unknown as { _canvas?: HTMLCanvasElement })?._canvas;
+    if (!el) return;
+    el.style.opacity = String(layer.opacity);
+    el.style.mixBlendMode =
+      layer.type === "raster" ? mapBlendModeToCss(layer.rasterSettings?.blendMode) : "normal";
+  }
+
+  function withCompositedLayerOpacities<T>(fn: () => T): T {
+    const restore: Array<{ kLayer: Konva.Layer; prev: number }> = [];
+    for (const layer of canvas.layers) {
+      const kLayer = konvaLayers.get(layer.id);
+      if (!kLayer || layer.opacity === 1) continue;
+      restore.push({ kLayer, prev: kLayer.opacity() });
+      kLayer.opacity(layer.opacity);
+    }
+    try {
+      return fn();
+    } finally {
+      for (const entry of restore) {
+        entry.kLayer.opacity(entry.prev);
+      }
+    }
+  }
   // Background layer (checkerboard)
   let bgLayer: Konva.Layer | null = null;
   let checkerRect: Konva.Rect | null = null;
@@ -172,7 +219,7 @@
       return;
     }
 
-    const compositeCanvas = stage.toCanvas({ pixelRatio: 1 });
+    const compositeCanvas = withCompositedLayerOpacities(() => stage!.toCanvas({ pixelRatio: 1 }));
     const ctx = compositeCanvas.getContext("2d")!;
     const pixel = ctx.getImageData(Math.round(pointerPos.x), Math.round(pointerPos.y), 1, 1).data;
     compositeCanvas.width = 0;
@@ -417,32 +464,31 @@
       }
       ctx.putImageData(data, 0, 0);
 
-      const overlayImg = new Image();
-      overlayImg.onload = () => {
-        if (!persistedMaskLayer || lastMaskSource !== url) return;
-
-        if (!persistedMaskNode) {
-          persistedMaskNode = new Konva.Image({
-            image: overlayImg,
-            x: 0,
-            y: 0,
-            width: canvas.canvasWidth,
-            height: canvas.canvasHeight,
-            listening: false,
-          });
-          persistedMaskLayer.add(persistedMaskNode);
-        } else {
-          persistedMaskNode.image(overlayImg);
-          persistedMaskNode.x(0);
-          persistedMaskNode.y(0);
-          persistedMaskNode.width(canvas.canvasWidth);
-          persistedMaskNode.height(canvas.canvasHeight);
+      if (!persistedMaskNode) {
+        persistedMaskNode = new Konva.Image({
+          image: overlayCanvas,
+          x: 0,
+          y: 0,
+          width: canvas.canvasWidth,
+          height: canvas.canvasHeight,
+          listening: false,
+        });
+        persistedMaskLayer.add(persistedMaskNode);
+      } else {
+        const prevImg = persistedMaskNode.image();
+        if (prevImg instanceof HTMLCanvasElement && prevImg !== overlayCanvas) {
+          prevImg.width = 0;
+          prevImg.height = 0;
         }
+        persistedMaskNode.image(overlayCanvas);
+        persistedMaskNode.x(0);
+        persistedMaskNode.y(0);
+        persistedMaskNode.width(canvas.canvasWidth);
+        persistedMaskNode.height(canvas.canvasHeight);
+      }
 
-        reorderStageLayers();
-        persistedMaskLayer.batchDraw();
-      };
-      overlayImg.src = overlayCanvas.toDataURL("image/png");
+      reorderStageLayers();
+      persistedMaskLayer.batchDraw();
     };
     img.onerror = () => {
       if (!persistedMaskLayer || lastMaskSource !== url) return;
@@ -462,7 +508,7 @@
     containerH = rect.height;
     stage.width(containerW);
     stage.height(containerH);
-    drawCheckerboard();
+    scheduleViewportApply();
   }
 
   function drawCheckerboard() {
@@ -512,10 +558,13 @@
     bgLayer.batchDraw();
   }
 
-  function syncKonvaLayers() {
-    if (!stage) return;
+  function syncKonvaLayers(): boolean {
+    if (!stage) return false;
 
     const sorted = [...canvas.layers].sort((a, b) => a.order - b.order);
+    const dimsChanged =
+      clippedDims.w !== canvas.canvasWidth || clippedDims.h !== canvas.canvasHeight;
+    let structureChanged = dimsChanged;
 
     for (const layer of sorted) {
       const isOverlayType = layer.type === "mask" || layer.type === "region";
@@ -523,8 +572,9 @@
       if (!konvaLayers.has(layer.id)) {
         const kLayer = new Konva.Layer({
           id: layer.id,
-          opacity: layer.opacity,
+          opacity: 1,
           visible: effectiveVisible,
+          listening: false,
         });
         kLayer.clip({
           x: 0,
@@ -533,17 +583,22 @@
           height: canvas.canvasHeight,
         });
         stage.add(kLayer);
+        applyLayerCanvasStyle(kLayer, layer);
         konvaLayers.set(layer.id, kLayer);
+        structureChanged = true;
       } else {
         const kLayer = konvaLayers.get(layer.id)!;
-        kLayer.opacity(layer.opacity);
+        if (kLayer.opacity() !== 1) kLayer.opacity(1);
         kLayer.visible(effectiveVisible);
-        kLayer.clip({
-          x: 0,
-          y: 0,
-          width: canvas.canvasWidth,
-          height: canvas.canvasHeight,
-        });
+        applyLayerCanvasStyle(kLayer, layer);
+        if (dimsChanged) {
+          kLayer.clip({
+            x: 0,
+            y: 0,
+            width: canvas.canvasWidth,
+            height: canvas.canvasHeight,
+          });
+        }
       }
     }
 
@@ -551,10 +606,18 @@
       if (!canvas.layers.find((l) => l.id === id)) {
         kLayer.destroy();
         konvaLayers.delete(id);
+        structureChanged = true;
       }
     }
 
-    reorderStageLayers();
+    if (dimsChanged) {
+      clippedDims = { w: canvas.canvasWidth, h: canvas.canvasHeight };
+    }
+
+    if (structureChanged) {
+      reorderStageLayers();
+    }
+    return structureChanged;
   }
 
   function applyViewport() {
@@ -647,10 +710,20 @@
     if (generation.mode !== "inpainting") return;
     const layer = canvas.activeLayer;
     if (layer?.type !== "mask") return;
-    try {
-      await canvas.syncMaskToGeneration(getMaskCanvas(), false);
-    } catch (error) {
-      console.error("Failed to auto-sync inpaint mask:", error);
+    // Fast check: avoid exporting 4M-pixel offscreen canvases on every brush stroke.
+    // Actual mask pixels are extracted lazily when Generate is clicked.
+    let hasNodes = false;
+    for (const meta of canvas.layers) {
+      if (meta.type !== "mask" || !meta.visible || !(meta.maskSettings?.enabled ?? true)) continue;
+      const kLayer = konvaLayers.get(meta.id);
+      if (kLayer && kLayer.getChildren().length > 0) {
+        hasNodes = true;
+        break;
+      }
+    }
+    if (!hasNodes) {
+      generation.maskImage = null;
+      canvas.setPersistedMaskPreview(null);
     }
   }
 
@@ -1482,7 +1555,7 @@
   function sampleColor(pos: { x: number; y: number }) {
     if (!stage) return;
 
-    const compositeCanvas = stage.toCanvas({ pixelRatio: 1 });
+    const compositeCanvas = withCompositedLayerOpacities(() => stage!.toCanvas({ pixelRatio: 1 }));
     const ctx = compositeCanvas.getContext("2d")!;
     const { zoom, panX, panY } = canvas.viewport;
     const screenX = pos.x * zoom + panX;
@@ -1552,8 +1625,10 @@
   // Reactive effects
   $effect(() => {
     void canvas.layers;
-    syncKonvaLayers();
-    applyViewport();
+    const structureChanged = syncKonvaLayers();
+    if (structureChanged) {
+      applyViewport();
+    }
 
     const restoreUrl = canvas.pendingMaskRestoreUrl;
     if (restoreUrl) {
@@ -1875,6 +1950,8 @@
       ctx.globalCompositeOperation =
         (layer.rasterSettings?.blendMode as GlobalCompositeOperation) ?? "source-over";
       ctx.drawImage(layerCanvas, 0, 0);
+      layerCanvas.width = 0;
+      layerCanvas.height = 0;
       ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = "source-over";
     }
@@ -1899,6 +1976,8 @@
       const layerCanvas = getLayerCanvas(layer.id);
       if (!layerCanvas) continue;
       ctx.drawImage(layerCanvas, 0, 0);
+      layerCanvas.width = 0;
+      layerCanvas.height = 0;
     }
 
     return offscreen;

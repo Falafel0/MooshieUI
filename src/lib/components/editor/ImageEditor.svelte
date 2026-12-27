@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { isTauri } from "../../utils/ipc.js";
+  const isTauriLinux = isTauri && /linux/i.test(navigator.platform || navigator.userAgent);
   import Move from "@lucide/svelte/icons/move";
   import Type from "@lucide/svelte/icons/type";
   import Bold from "@lucide/svelte/icons/bold";
@@ -1775,7 +1777,7 @@
   function draw() {
     const canvas = viewEl;
     if (!canvas || !stageW || !stageH) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = isTauriLinux ? 1 : (window.devicePixelRatio || 1);
     const width = Math.round(stageW * dpr);
     const height = Math.round(stageH * dpr);
     if (canvas.width !== width || canvas.height !== height) {

@@ -1945,6 +1945,7 @@ class CanvasStore {
     this.inpaintDrawMode = "mask";
 
     if (resolvedUrl) {
+      this.setLayerThumbnail(baseId, resolvedUrl);
       this.queueLayerHydration(baseId, resolvedUrl, true);
     }
 
@@ -1990,6 +1991,10 @@ class CanvasStore {
       return false;
     }
 
+    if (!uploadToComfy) {
+      return true;
+    }
+
     const exportCanvas = document.createElement("canvas");
     exportCanvas.width = maskCanvas.width;
     exportCanvas.height = maskCanvas.height;
@@ -2007,11 +2012,11 @@ class CanvasStore {
     }
     exportCtx.putImageData(imgData, 0, 0);
 
-    if (uploadToComfy) {
-      this.persistedMaskPreviewUrl = exportCanvas.toDataURL("image/png");
-      const result = await this.exportLayerAsImage(exportCanvas, "canvas_mask.png");
-      generation.maskImage = result.name;
-    }
+    this.persistedMaskPreviewUrl = exportCanvas.toDataURL("image/png");
+    const result = await this.exportLayerAsImage(exportCanvas, "canvas_mask.png");
+    generation.maskImage = result.name;
+    exportCanvas.width = 0;
+    exportCanvas.height = 0;
 
     return true;
   }
