@@ -584,8 +584,8 @@ export interface GenerationParams {
   guide_end_percent?: number;
   /** Anima character reference: second character, stitched right of style_ref_image. */
   style_ref_image_2?: string | null;
-  /** Anima Style Reference method (Reference Adapter, SnapRef or art style). */
-  anima_ref_method?: "anima_ref_adapter" | "snapref" | "art_style";
+  /** Anima Style Reference method (Reference Adapter, SnapRef, Role Ref KV or art style). */
+  anima_ref_method?: "anima_ref_adapter" | "snapref" | "role_ref_kv" | "art_style";
   /** Anima art style: MooshieAnimaArtStyle stats_match (0 off, 0.6 default). */
   anima_art_style_match?: number;
   /** Anima art style: keep the prompt's composition (first quarter of steps untouched). */
@@ -594,9 +594,14 @@ export interface GenerationParams {
   anima_art_style_megapixels?: number;
   /** SnapRef: adapter weights file in models/loras. */
   snapref_adapter?: string | null;
-  snapref_mode?: "Character & Style" | "Character";
+  snapref_mode?: "Character & Style" | "Character" | "Style" | "Mix";
   snapref_fidelity?: number;
-  snapref_references?: { image: string | null; strength: number }[];
+  snapref_two_characters?: boolean;
+  snapref_references?: { image: string | null; strength: number; role?: "cs" | "char" | "style" }[];
+  /** Anima-Role-Ref-KV: adapter weights file in models/loras. */
+  role_ref_kv_adapter?: string | null;
+  /** Anima-Role-Ref-KV: AnimaRoleRefKVApply strength (0 to 2, default 1). */
+  role_ref_kv_strength?: number;
   /** Anima character reference: AnimaRefAdapter ref_guidance (1 = no extra model call). */
   anima_ref_guidance?: number;
   /** Anima character reference: AnimaRefAdapter correction (apg, rescale, none). */
@@ -635,6 +640,10 @@ export interface GenerationParams {
   video_last_frame?: string | null;
   /** ref2va reference images (ComfyUI input filenames), at most 9. */
   video_ref_images?: string[];
+  /** ref2va reference videos (ComfyUI input filenames), at most 3. */
+  video_ref_videos?: string[];
+  /** Pass each reference video's soundtrack to MiniMaxH3ReferenceToVideo. */
+  video_ref_video_audio?: boolean;
   video_rife_enabled?: boolean;
   video_rife_multiplier?: number;
   video_rife_scale_factor?: number;

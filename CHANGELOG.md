@@ -1,5 +1,80 @@
 # Changelog
 
+## What's New in v2.4.31
+
+### Video Generation
+- **MiniMax H3 Reference Videos**: added native **Reference Videos** upload slots (`Video 1` to `Video 3`, resampled to 24 fps) and a **Use reference video audio** toggle in MiniMax H3 **References** mode.
+
+### Anima Style Reference
+- **SnapRef v3**: added **Style** and **Mix** modes, a **Two characters** toggle, per-slot **Slot role** selectors, and BF16/FP8 v3 weight downloads while keeping existing local v1/v2 weights selectable.
+- **Role Ref KV**: added `Anima-Role-Ref-KV` as a Style Reference method with character image, optional **Pose reference (optional)**, dedicated strength slider, and v3.1 adapter downloads.
+- **Pinned node pack sync**: managed ComfyUI automatically updates pinned third-party custom node packs on startup when their pinned revision changes, skipping Git LFS weight smudges on clone.
+
+### UI & Usability
+- **Unified loaders and instant tooltips**: standardized loading spinners and skeleton placeholders across pickers, modals, gallery grids, and the music library, and upgraded `InfoTip` tooltips to hover/focus/click popovers rendered above overflow containers.
+- **Cleaner layout and zero nested overlays**: integrated the sidebar logo into the navigation column, replaced stacked section borders with hairline dividers, floated the generation progress bar over the preview pane, reserved stable heights for input previews and cancel slots, and moved gallery notification reading into an in-place detail view that no longer stacks behind mobile drawers.
+- **Full-row clicks and streamlined badges**: made Gallery Details rows and manager list items clickable across the entire row with a `···` action menu, restricted badges to rare exceptions (`18+`, Beta, Recommended, Gated, comic warnings), and tightened Setup Wizard copy.
+
+### ComfyUI v0.50.0
+- **Pin updated to v0.50.0**: switches tokenization directly to `tokenizers`, updates `comfy-kitchen` to `0.2.45` with HIP mesh ops, prioritizes cuDNN attention on SM90/SM10X Windows GPUs, batches MiniMax H3 still tile rows, lowers solid remesh VRAM, adds `ForecastCache` and ACE Music audio-code routing to YuE2, plus upstream fixes and Partner node updates.
+
+### Maintenance
+- **Dependencies and contributor docs**: updated Rust (`windows-sys` 0.101.0, `rusqlite` 0.44.0, `if-addrs` 0.16.0, and minor/patch crates), npm packages, and `dtolnay/rust-toolchain`, and documented third-party node pinning, browser-mode command role tiers, and PR scope rules.
+
+---
+
+## What's New in v2.4.30
+
+### Live Logs
+- **Live terminal log drawer**: open it any time from the sidebar **Logs** button (`Ctrl+Shift+L`), **Settings → About → Troubleshooting → Open Live Logs**, the mobile **More** menu, or the **View logs** link on error toasts, notifications and preview banners. ComfyUI's full output now streams into the log, the drawer has **ComfyUI**, **App** and **Console** tabs with an **Errors** filter, and generation failures (execution errors, lost generations, OOM restarts) persist as a dismissible banner and notification history instead of disappearing with the toast.
+
+### Prompt & Scene Handling
+- **Requests pass through as written**: the enhance flows, Prompt Assistant and the scene pipeline no longer rewrite or filter requests for minor characters. Saved-character tags and keyframe tags go through unchanged, the SFW/explicit rating still steers the NovelAI vocabulary block, and provider refusals surface as they are. The **Minors rule** option and the scene's **This character is a minor** flag are gone from the UI.
+- **NovelAI tag parentheses**: autocomplete, Related Tags and spellcheck now insert Danbooru tags with unescaped parentheses in NovelAI mode (`alien (movie)` instead of `alien \(movie\)`); ComfyUI and A1111 escaping is unchanged.
+
+### ComfyUI v0.49.0
+- **Pin updated to v0.49.0**: brings ACE Music V1 Flash, Seamless Tiling nodes (Flux, Ideogram, Krea, MOSS, Qwen Image, Z image and Minimax Image), Spark attention on 20/16-series GPUs, FLUX 3.1 video nodes, plus fixes and optimizations.
+
+---
+
+## What's New in v2.4.29
+
+v2.4.28 was tagged but never published. Everything below ships in this release, including the changes from v2.4.28.
+
+### Prompt Assistant & Content Safety
+- **Fewer false-positive minor-character blocks**: stopped generic words and non-character descriptors (such as `star`, `poppy`, `guard`, `sun`, `red`, `elf`, `knight`, or `fox`), single-word prefix/color/flower fragments, `//` commented-out lines, and disabled NovelAI character boxes from falsely matching saved minor character cards during Enhance requests, and hardened sexual/minor keyword matching against false friends and negated phrases (`without`, `instead of`, `rather than`).
+- **Clearer safety block messages**: when a saved minor card triggers a local block, the error message now names the matched prompt word and explicit term so unexpected triggers are easy to diagnose.
+
+### Characters Workflow
+- **Saved character sorting**: added persistent alphabetical (**Name A-Z**, **Name Z-A**) and date (**Newest first**, **Oldest first**) **Sort characters** controls across the Characters tab (including variant dropdowns), character picker modal, NovelAI character links, and Comic Cast picker.
+- **Replace-first character actions**: defaulted character cards to **Replace** with a split-button menu for targeted replacement or adding another character, plus NovelAI character box swap.
+- **Faster cleanup & browser extraction**: added 1-click **Delete** and multi-select bulk **Delete** with an **Undo** toast, and routed browser **Extract Character** imports through image-to-character extraction.
+
+### Companion Browser Extension & Bridge
+- **Chromium and Firefox companion extension**: added the MooshieUI MV3 browser extension alongside a token-protected loopback **Browser extension bridge** (`127.0.0.1`) under **Settings > Browser extension**.
+- **Import image from browser**: send images, prompts, presets, wildcards, and audio/video clips directly from web pages into **Load Recipe**, **Image to Image**, **Image Edit**, **Inpaint**, **Outpaint**, **ControlNet**, **Reference**, **Style Ref**, **Extract Character**, **Video Start Frame**, **Video End Frame**, **Video Ref**, **Interrogator**, **Image Editor**, **Comic Cast**, **Image to 3D**, or save straight to the gallery.
+- **Scanner, drag dock & quick generate**: added the Tier 3 TrustMark WASM scanner, floating drag-to-send dock, popup Quick Generate tab, improved SPA/lightbox image hit-testing, better modal button contrast, and fixed Firefox duplicate popups.
+
+### New Models, Video, 3D & ComfyUI v0.48.2
+- **Updated managed ComfyUI pin to v0.48.2**: brings upstream model, node, and runtime updates required by the new engines below.
+- **PAN 2 and Fast PAN 2 local video engine**: added **PAN 2** (**PAN 2 Base INT8**, **PAN 2 Base BF16**, and 8-step **Fast PAN 2 INT8**) under **Local Engine**.
+- **Ideogram 4.6**: added Ideogram 4.6 text-to-image, Image Edit, and **Preserve unchanged areas** (Snapback).
+- **Direct3D-V3 surface refinement**: added optional **Surface refinement (Direct3D-V3)** (`Off`, `512`, `1024`, `1536`) to carve finer geometry on Pixal3D Image-to-3D meshes.
+- **BlockSparseAttention**: wired ComfyUI BlockSparseAttention (`Spark`, `Sol`, and **VSA / VSA2 (trained models)**) for video and image generation.
+- **Comfy Credits Partner models**: added **FLUX 3.1** (Image and Video) and **Nano Banana 3**, and fixed **Seedream 5.5 4K**.
+
+### Linux, Downloads & Decoding Fixes
+- **Linux ROCm, Intel XPU & CPU PyTorch setup fixed**: prioritized the selected PyTorch backend index (`--index`) over PyPI (`--default-index`) in `uv pip install` so fresh Linux AMD ROCm (as well as Intel XPU and CPU) setups install matching backend wheels instead of generic CUDA `torch`.
+- **Linux desktop video playback fixed**: streamed `.mp4` gallery videos over a per-session, token-protected `127.0.0.1` loopback HTTP server with unclamped byte-range support to work around WebKitGTK rejecting custom `gallery://` video URLs.
+- **Resumable downloads on slow connections**: added `.part` HTTP Range/`If-Range` resume and transient retries across model, ComfyUI, prompt assistant, and interrogator downloads.
+- **Interrogator ONNX Runtime fallback mirror**: added a NuGet v3 fallback mirror when upstream GitHub ONNX Runtime release assets return 404.
+- **Large JPEG XL decoding fixed**: replaced `jxl-oxide` with `jxl 0.8` so JPEG XL gallery images larger than 256 px decode reliably.
+
+### Maintenance
+- **Dependency updates**: migrated `sysinfo` to `0.40`, aligned `@tauri-apps/plugin-fs` and `@tauri-apps/plugin-dialog` with Rust `Cargo.lock`, and updated Rust, npm, and GitHub Actions dependencies.
+
+---
+
 ## What's New in v2.4.27
 
 ### ComfyUI Updater, Startup Recovery & Shutdown Reliability

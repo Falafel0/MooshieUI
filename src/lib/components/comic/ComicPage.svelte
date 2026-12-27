@@ -12,6 +12,11 @@
   import { promptAssistant } from "../../stores/promptAssistant.svelte.js";
   import { architectureLabel, savedCharacters, type SavedCharacter } from "../../stores/savedCharacters.svelte.js";
   import {
+    CHARACTER_SORT_ORDERS,
+    compareCharacters,
+    type CharacterSortOrder,
+  } from "../../utils/characterSort.js";
+  import {
     LAYOUT_TEMPLATES,
     MAX_PANELS,
     ONE_SHOT_MAX_PANELS,
@@ -230,11 +235,12 @@
   const anyPageHasContent = $derived(comic.pages.some((p) => comic.pageHasContent(p)));
   const sortedCharacters = $derived.by(() => {
     const cur = savedCharacters.currentArchitecture;
+    const sortOrder = savedCharacters.sortOrder;
     return [...savedCharacters.characters].sort((a, b) => {
       const aMatch = cur && a.architecture === cur ? 0 : 1;
       const bMatch = cur && b.architecture === cur ? 0 : 1;
       if (aMatch !== bMatch) return aMatch - bMatch;
-      return b.updatedAt - a.updatedAt;
+      return compareCharacters(a, b, sortOrder);
     });
   });
 
@@ -1333,8 +1339,6 @@
                   <span class="absolute inset-x-0 bottom-0 bg-red-700/90 py-0.5 text-center text-[10px] text-white">{locale.t("comic.failed")}</span>
                 {:else if result?.issues && result.issues.length > 0}
                   <span class="absolute right-1 top-1 rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-neutral-950" title={locale.t("comic.issues_badge_title")}>!{result.issues.length}</span>
-                {:else if result?.issues && result.issues.length === 0}
-                  <span class="absolute right-1 top-1 rounded-full bg-emerald-600 px-1.5 text-[10px] text-white" title={locale.t("comic.check_passed")}>✓</span>
                 {/if}
               </button>
             </div>
@@ -1485,8 +1489,6 @@
                   <span class="absolute inset-x-0 bottom-0 bg-red-700/90 py-0.5 text-center text-[10px] text-white">{locale.t("comic.failed")}</span>
                 {:else if result?.issues && result.issues.length > 0}
                   <span class="absolute right-1 top-1 rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-neutral-950" title={locale.t("comic.issues_badge_title")}>!{result.issues.length}</span>
-                {:else if result?.issues && result.issues.length === 0}
-                  <span class="absolute right-1 top-1 rounded-full bg-emerald-600 px-1.5 text-[10px] text-white" title={locale.t("comic.check_passed")}>✓</span>
                 {/if}
               </button>
             </div>
@@ -2107,13 +2109,28 @@
     onkeydown={(e) => { if (e.key === "Escape") showCharPicker = false; }}
   >
     <div class="flex max-h-[80vh] w-full max-w-lg flex-col rounded-xl border border-neutral-700 bg-neutral-900 text-xs text-neutral-200 shadow-2xl">
-      <div class="flex items-center justify-between border-b border-neutral-800 px-4 py-3">
+      <div class="flex items-center justify-between gap-2 border-b border-neutral-800 px-4 py-3">
         <h2 class="text-sm font-medium text-neutral-100">{locale.t("comic.pick_character")}</h2>
-        <button
-          class="rounded px-2 py-0.5 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
-          onclick={() => (showCharPicker = false)}
-          aria-label={locale.t("comic.close")}
-        >&times;</button>
+        <div class="flex items-center gap-2">
+          <select
+            name="comic-character-sort"
+            value={savedCharacters.sortOrder}
+            onchange={(e) =>
+              savedCharacters.setSortOrder((e.currentTarget as HTMLSelectElement).value as CharacterSortOrder)}
+            class="rounded border border-neutral-700 bg-neutral-950 px-1.5 py-1 text-[11px] text-neutral-200 focus:border-indigo-500 focus:outline-none"
+            title={locale.t("characters.sort_title")}
+            aria-label={locale.t("characters.sort_title")}
+          >
+            {#each CHARACTER_SORT_ORDERS as sort (sort)}
+              <option value={sort}>{locale.t(`characters.sort.${sort}`)}</option>
+            {/each}
+          </select>
+          <button
+            class="rounded px-2 py-0.5 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
+            onclick={() => (showCharPicker = false)}
+            aria-label={locale.t("comic.close")}
+          >&times;</button>
+        </div>
       </div>
       <div class="flex-1 space-y-2 overflow-y-auto p-3">
         {#if sortedCharacters.length === 0}

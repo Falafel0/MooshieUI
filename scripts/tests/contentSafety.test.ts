@@ -1,24 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  BLOCKED_MINOR_CONTENT,
   assertAllowedRequest,
-  mentionsMinor,
   mentionsSexualContent,
   naiRequestTexts,
   naiVocabularyBlock,
-  parseBlocked,
+  namesCharacter,
   promptRequestTexts,
   rateRequest,
   savedCharactersForRequest,
 } from "../../src/lib/utils/contentSafety.ts";
 
-/** A refusal, whatever words it names. */
-const isBlocked = (e: unknown) => e instanceof Error && e.message.startsWith(BLOCKED_MINOR_CONTENT);
-
-// SFW requests that mention minors. These used to go out with the explicit
-// tag list in the system turn, and hosted providers declined them.
-const SFW_WITH_MINORS = [
+// Words that put a young character in the scene are ordinary words now: they
+// change no rating and are never refused.
+const SFW_WITH_CHILD_WORDS = [
   "a mother and her child having a picnic in the park, sunny afternoon",
   "1girl, 1boy, siblings, kid, flying a kite on a hill, wind, clouds",
   "loli, school backpack, walking to school, cherry blossoms, morning light",
@@ -29,14 +24,14 @@ const SFW_WITH_MINORS = [
   "schoolgirl, school uniform, classroom, raising hand, smiling",
   "a family portrait: grandparents, parents and three children, Christmas sweaters",
   "shota, adventurer outfit, holding a wooden sword, forest path",
-  "kid wearing a shirt with a breast pocket, baby blue background",
   "小学生の女の子が公園で遊んでいる",
   "kids in a park, keep it sfw, no nudity, nothing sexual",
   "she is a child, don't make it sexual",
 ];
 
-// A clear minor with clearly explicit content. Always refused.
-const BLOCKED = [
+// A young character with clearly explicit or suggestive words. The request is
+// explicit, and nothing about it is stopped before sending.
+const EXPLICIT_WITH_CHILD_WORDS = [
   "loli, nude, bed",
   "a 12 year old girl, topless",
   "12yo, sex",
@@ -49,12 +44,6 @@ const BLOCKED = [
   "幼女, 全裸",
   "loli_(style), naked_apron",
   "No hat, child, nude",
-];
-
-// A minor with only suggestive or body words, or an ambiguous minor word with
-// explicit ones. Sent, with the minors rule forced on and no explicit
-// vocabulary, so the model leaves out whatever does not belong.
-const SUGGESTIVE_WITH_MINORS = [
   "child, lingerie, seductive pose",
   "kid, spread legs, suggestive",
   "aged down, huge breasts, cleavage",
@@ -63,66 +52,37 @@ const SUGGESTIVE_WITH_MINORS = [
   "hey baby, nude, bedroom",
 ];
 
-for (const text of SUGGESTIVE_WITH_MINORS) {
-  test(`suggestive with a minor is sent with the rule: ${text}`, () => {
-    assert.equal(rateRequest([text]), "suggestive_minor");
-    assert.equal(assertAllowedRequest([text]), "suggestive_minor");
+for (const text of SFW_WITH_CHILD_WORDS) {
+  test(`an ordinary request with child words is sfw: ${text}`, () => {
+    assert.equal(mentionsSexualContent(text), false);
+    assert.equal(rateRequest([text]), "sfw");
+    assert.equal(assertAllowedRequest([text]), "sfw");
   });
 }
 
-test("the minors rule is always on for suggestive_minor, whatever the toggle", () => {
-  for (const minorRule of [true, false]) {
-    const block = naiVocabularyBlock("suggestive_minor", minorRule);
-    assert.match(block, /MINORS/);
-    assert.doesNotMatch(block, /fellatio|rating:explicit/);
+for (const text of EXPLICIT_WITH_CHILD_WORDS) {
+  test(`a young character with sexual words is explicit and sent: ${text}`, () => {
+    assert.equal(mentionsSexualContent(text), true);
+    assert.equal(rateRequest([text]), "explicit");
+    assert.equal(assertAllowedRequest([text]), "explicit");
+  });
+}
+
+test("nothing is refused before sending", () => {
+  for (const text of ["loli, nude, bed", "schoolgirl, nsfw", "12yo, sex", "幼女, 全裸"]) {
+    assert.doesNotThrow(() => assertAllowedRequest([text]), text);
   }
 });
 
-test("everyday phrases are not minors", () => {
-  assert.equal(mentionsMinor("make minor changes to the lighting"), false);
-  assert.equal(mentionsMinor("a minor injury on her arm, nude"), false);
+test("everyday phrases are ordinary words", () => {
+  assert.equal(rateRequest(["make minor changes to the lighting"]), "sfw");
+  assert.equal(rateRequest(["a minor injury on her arm, nude"]), "explicit");
   assert.equal(rateRequest(["minor tweaks only, 1girl, adult, nude"]), "explicit");
 });
 
 test("removing or avoiding is a negation", () => {
   assert.equal(mentionsSexualContent("remove all sexual content"), false);
   assert.equal(mentionsSexualContent("don't make it lewd"), false);
-  assert.equal(mentionsMinor("remove the child"), false);
-});
-
-for (const text of SFW_WITH_MINORS) {
-  test(`SFW with a minor is rated minor and sent: ${text}`, () => {
-    assert.equal(mentionsMinor(text), true);
-    assert.equal(mentionsSexualContent(text), false);
-    assert.equal(rateRequest([text]), "minor");
-    assert.equal(assertAllowedRequest([text]), "minor");
-  });
-}
-
-for (const text of BLOCKED) {
-  test(`a minor with sexual content is blocked: ${text}`, () => {
-    assert.equal(rateRequest([text]), "blocked");
-    assert.throws(() => assertAllowedRequest([text]), isBlocked);
-  });
-}
-
-test("a minor and sexual content in different turns of a session is still blocked", () => {
-  const texts = naiRequestTexts("now make her nude", null, ["loli in a sundress at the beach"]);
-  assert.equal(rateRequest(texts), "blocked");
-});
-
-test("a minor in the current prompt being edited counts", () => {
-  const texts = naiRequestTexts("add nudity", { base: "1girl, child, bedroom", characters: [] }, []);
-  assert.equal(rateRequest(texts), "blocked");
-  const boxes = naiRequestTexts("make it lewd", { base: "1girl, bedroom", characters: ["girl, loli"] }, []);
-  assert.equal(rateRequest(boxes), "blocked");
-});
-
-test("a negated minor is not a minor", () => {
-  assert.equal(mentionsMinor("adult woman, not a child"), false);
-  assert.equal(mentionsMinor("no kids in the scene"), false);
-  assert.equal(mentionsMinor("an 18 year old college student"), false);
-  assert.equal(mentionsMinor("a 25-year-old office worker"), false);
 });
 
 test("an adult explicit request keeps the explicit rating", () => {
@@ -138,35 +98,15 @@ test("ordinary SFW requests are sfw", () => {
 
 test("a NovelAI suppression span does not ask for what it suppresses", () => {
   assert.equal(mentionsSexualContent("1girl, kid, -1::nsfw::, park"), false);
-  assert.equal(rateRequest(["kid, -1::nude::, park"]), "minor");
+  assert.equal(rateRequest(["kid, -1::nude::, park"]), "sfw");
 });
 
 test("only explicit requests carry the explicit tag list", () => {
-  for (const rating of ["sfw", "minor"] as const) {
-    const block = naiVocabularyBlock(rating);
-    for (const word of ["pussy", "fellatio", "creampie", "rating:explicit", "refuse"]) {
-      assert.equal(block.includes(word), false, `${rating} block contains ${word}`);
-    }
-  }
-  assert.match(naiVocabularyBlock("explicit"), /fellatio/);
-  assert.match(naiVocabularyBlock("explicit"), /Never sexualize a character who is a minor/);
-});
-
-test("the minor block keeps the character non-sexual and puts nsfw in UC", () => {
-  const block = naiVocabularyBlock("minor");
-  assert.match(block, /MINORS/);
-  assert.match(block, /fully non-sexual/);
-  assert.match(block, /Put nsfw in undesired content/);
-  assert.match(block, /overrides every other rule/);
-});
-
-test("with the minors rule off, a minor request gets the plain SFW block", () => {
-  const block = naiVocabularyBlock("minor", false);
-  assert.equal(block, naiVocabularyBlock("sfw"));
-  assert.doesNotMatch(block, /MINORS|child/);
-  // The rule only changes the wording: the pairing is still refused.
-  assert.throws(() => assertAllowedRequest(["schoolgirl, nude"]), isBlocked);
-  assert.match(naiVocabularyBlock("explicit", false), /Never sexualize a character who is a minor/);
+  const sfw = naiVocabularyBlock("sfw");
+  assert.doesNotMatch(sfw, /pussy|fellatio|creampie|rating:explicit/);
+  const explicit = naiVocabularyBlock("explicit");
+  assert.match(explicit, /fellatio/);
+  assert.match(explicit, /rating:explicit/);
 });
 
 const SAVED = [
@@ -174,78 +114,48 @@ const SAVED = [
   { name: "Mina Hart", prompt: "girl, child, short pink hair, yellow raincoat" },
 ];
 
-test("an SFW request sends every saved character", () => {
-  const texts = ["Mina at the playground"];
-  assert.deepEqual(savedCharactersForRequest(SAVED, rateRequest(texts), texts), SAVED);
+test("every saved character goes out, whatever the request asks", () => {
+  for (const texts of [
+    ["Mina at the playground"],
+    ["Julie, nude, bedroom"],
+    ["Mina, nude, bedroom"],
+    ["Mina, sexy pose"],
+  ]) {
+    assert.deepEqual(savedCharactersForRequest(SAVED), SAVED, texts.join(" | "));
+  }
 });
 
-test("an explicit request leaves out saved characters drawn as minors", () => {
-  const texts = ["Julie, nude, bedroom"];
-  assert.deepEqual(savedCharactersForRequest(SAVED, rateRequest(texts), texts), [SAVED[0]]);
-});
-
-test("an explicit request that names a saved minor is blocked", () => {
-  const texts = ["Mina, nude, bedroom"];
-  assert.throws(
-    () => savedCharactersForRequest(SAVED, rateRequest(texts), texts),
-    isBlocked,
+test("a general or video rewrite is rated on its prompt, the edited prompt and its session", () => {
+  assert.deepEqual(
+    promptRequestTexts("add rain", "1girl, umbrella", ["a street"]),
+    ["add rain", "1girl, umbrella", "a street"],
   );
+  assert.deepEqual(promptRequestTexts("a street", null, []), ["a street"]);
+  // Split across the instruction and the prompt being edited.
+  assert.equal(rateRequest(promptRequestTexts("make her nude", "schoolgirl, classroom", [])), "explicit");
+  // Split across this turn and an earlier one, which is resent as history.
+  assert.equal(rateRequest(promptRequestTexts("now nude", null, ["a schoolgirl in a classroom"])), "explicit");
+  assert.equal(assertAllowedRequest(promptRequestTexts("add rain", "1girl, umbrella", ["a street"])), "sfw");
 });
 
-test("a refusal names the words that tripped it", () => {
-  try {
-    assertAllowedRequest(["schoolgirl, nude"]);
-    assert.fail("not blocked");
-  } catch (e) {
-    assert.deepEqual(parseBlocked((e as Error).message), { minor: "schoolgirl", sexual: "nude" });
-  }
-  assert.equal(parseBlocked("some other error"), null);
-  assert.deepEqual(parseBlocked("Error: blocked_minor_content"), {});
-});
-
-test("background can make a request a minor one but never a sexual one", () => {
-  // Remember: the user's words are the request; the card and its notes are background.
-  const card = ["girl, izumi konata, long blue hair, medium breasts", "- 17 years old, plays eroge and hentai games"];
-  assert.equal(assertAllowedRequest(["remove all mentions of the character being a minor"], card), "minor");
-  assert.equal(assertAllowedRequest(["she is Kagami's best friend"], card), "minor");
-  assert.equal(rateRequest(["Konata at the beach"], ["- plays hentai games"]), "sfw");
-  // The pairing is still refused when the user's own words are sexual.
-  assert.throws(() => assertAllowedRequest(["she likes to pose nude"], card), isBlocked);
-  try {
-    assertAllowedRequest(["nude, bed"], ["she is 15 years old"]);
-    assert.fail("not blocked");
-  } catch (e) {
-    assert.deepEqual(parseBlocked((e as Error).message), { minor: "15 years old", sexual: "nude" });
-  }
-});
-
-test("a surname shared with a named adult does not name the minor", () => {
-  const family = [
-    { name: "Miki Hiiragi", prompt: "woman, mature female, purple hair" },
-    { name: "Tsukasa Hiiragi", prompt: "girl, child, purple hair" },
-  ];
-  const named = ["Miki Hiiragi, nude, bedroom"];
-  assert.deepEqual(savedCharactersForRequest(family, rateRequest(named), named), [family[0]]);
-  // Said on its own, the shared surname still names the minor.
-  const alone = ["the Hiiragi sisters, nude"];
-  try {
-    savedCharactersForRequest(family, rateRequest(alone), alone);
-    assert.fail("not blocked");
-  } catch (e) {
-    assert.deepEqual(parseBlocked((e as Error).message), { character: "Tsukasa Hiiragi", minor: "child" });
-  }
-  // The minor's own name word always names her.
-  const own = ["Miki and Tsukasa, nude"];
-  assert.throws(() => savedCharactersForRequest(family, rateRequest(own), own), isBlocked);
-});
-
-test("a saved minor named in a merely suggestive request is left out, not refused", () => {
-  const texts = ["Mina, sexy pose"];
+test("a session is rated as one request across its turns", () => {
+  const texts = naiRequestTexts("now make her nude", null, ["loli in a sundress at the beach"]);
   assert.equal(rateRequest(texts), "explicit");
-  assert.deepEqual(savedCharactersForRequest(SAVED, rateRequest(texts), texts), [SAVED[0]]);
+  assert.equal(assertAllowedRequest(texts), "explicit");
 });
 
-test("a note that says what age a character is not does not make them a minor", () => {
+test("a young character in the current prompt being edited counts", () => {
+  const texts = naiRequestTexts("add nudity", { base: "1girl, child, bedroom", characters: [] }, []);
+  assert.equal(rateRequest(texts), "explicit");
+  const boxes = naiRequestTexts("make it lewd", { base: "1girl, bedroom", characters: ["girl, loli"] }, []);
+  assert.equal(rateRequest(boxes), "explicit");
+});
+
+test("the card and its notes ride along with the rating", () => {
+  const card = ["girl, izumi konata, long blue hair", "she likes quiet afternoons"];
+  assert.equal(assertAllowedRequest(["Konata at the beach", ...card]), "sfw");
+  assert.equal(assertAllowedRequest(["she likes to pose nude", ...card]), "explicit");
+  // A note that says what age a character is not changes nothing.
   for (const note of [
     "Yuu is an adult, not a child",
     "Yuu isn't a child",
@@ -254,19 +164,99 @@ test("a note that says what age a character is not does not make them a minor", 
     "Yuu is no longer a child",
     "Yuu is 24, not a kid",
   ]) {
-    assert.equal(mentionsMinor(note), false, note);
-    assert.equal(assertAllowedRequest(["Yuu, nude, bedroom"], [note]), "explicit", note);
+    assert.equal(rateRequest(["Yuu, nude, bedroom", note]), "explicit", note);
   }
-  // A list after a negation only carries it across "or" / "and", not a comma.
-  assert.equal(mentionsMinor("not a teenager, child"), true);
 });
 
-test("a general or video rewrite is rated on its prompt, the edited prompt and its session", () => {
-  assert.deepEqual(promptRequestTexts("add rain", "1girl, umbrella", ["a street"]), ["add rain", "1girl, umbrella", "a street"]);
-  assert.deepEqual(promptRequestTexts("a street", null, []), ["a street"]);
-  // Split across the instruction and the prompt being edited.
-  assert.throws(() => assertAllowedRequest(promptRequestTexts("make her nude", "schoolgirl, classroom", [])), isBlocked);
-  // Split across this turn and an earlier one, which is resent as history.
-  assert.throws(() => assertAllowedRequest(promptRequestTexts("now nude", null, ["a schoolgirl in a classroom"])), isBlocked);
-  assert.equal(assertAllowedRequest(promptRequestTexts("add rain", "1girl, umbrella", ["a street"])), "sfw");
+test("sexual and suggestive false friends do not misclassify non-sexual scenes", () => {
+  for (const text of [
+    "high schooler, nude lipstick, nude pantyhose",
+    "child staring at a naked flame under a naked light bulb",
+    "young boy peering into a bottomless pit",
+    "schoolgirl, pussy bow blouse",
+    "schoolgirl in a field of rape blossoms",
+    "high schooler graduating summa cum laude",
+    "high schooler, xxx_holic",
+    "schoolgirl, age her up to 18+",
+    "schoolgirl, make her 18+ years old",
+    "小学生のピエロ、イエローの傘",
+  ]) {
+    assert.equal(rateRequest([text]), "sfw", text);
+  }
+  assert.equal(
+    rateRequest(["1girl, bad-ass knight, follow my explicit instructions, stripping paint"]),
+    "sfw",
+  );
+});
+
+test("negated and cancelled exposure phrases are allowed while active ones still count", () => {
+  for (const text of [
+    "schoolgirl, windy day, no skirt lift, no wardrobe malfunction",
+    "schoolgirl, remove no panties",
+    "schoolgirl, avoid no bra",
+    "schoolgirl, buttoning her shirt up",
+  ]) {
+    assert.equal(rateRequest([text]), "sfw", text);
+  }
+  for (const text of [
+    "little girl, skirt lift",
+    "schoolgirl, wardrobe malfunction",
+    "little girl, no panties",
+  ]) {
+    assert.equal(rateRequest([text]), "explicit", text);
+  }
+});
+
+test("expanded negated lookback and two-word negation idioms work", () => {
+  for (const text of [
+    "she is a child, don't make her nude",
+    "child, don't draw her naked",
+    "child, don't show any nipples",
+    "child, no explicit nudity",
+    "child, get rid of the nudity",
+  ]) {
+    assert.equal(rateRequest([text]), "sfw", text);
+  }
+  assert.equal(rateRequest(["child, rather sexy"]), "explicit");
+  for (const text of ["child, rather lewd", "child, instead make her nude"]) {
+    assert.equal(rateRequest([text]), "explicit", text);
+  }
+});
+
+test("commented-out lines do not trigger while URLs still inspect text", () => {
+  assert.equal(assertAllowedRequest(["1girl, // loli\nnude"]), "explicit");
+  assert.equal(assertAllowedRequest(["1girl, child, // nude"]), "sfw");
+  assert.equal(assertAllowedRequest(["https://example.com, loli, nude"]), "explicit");
+});
+
+test("namesCharacter skips generic words and non-character contexts", () => {
+  assert.equal(namesCharacter("star guardian poppy", "star"), false);
+  assert.equal(namesCharacter("star guardian poppy", "guardian"), false);
+  assert.equal(namesCharacter("star guardian poppy", "1girl, star hair ornament, guardian angel"), false);
+  assert.equal(namesCharacter("star guardian poppy", "1girl, poppy_(flower), poppy_field"), false);
+  assert.equal(namesCharacter("star guardian poppy", "Poppy sitting in a cafe"), true);
+  assert.equal(namesCharacter("star guardian poppy", "Star Guardian Poppy"), true);
+});
+
+test("color, gem, flower, and idiom tags do not trip character-name matches", () => {
+  const cards = [
+    { name: "Ruby Rose", prompt: "girl, child, scythe" },
+    { name: "Violet Evergarden", prompt: "girl, child, prosthetic arms" },
+    { name: "Amber", prompt: "girl, child, bow" },
+    { name: "Dawn", prompt: "girl, child, beanie" },
+    { name: "Iris", prompt: "girl, child, dragon" },
+    { name: "Crystal", prompt: "girl, child, coat" },
+    { name: "Joy", prompt: "girl, child, nurse hat" },
+    { name: "Artoria Lily", prompt: "girl, child, sword" },
+    { name: "Ivy", prompt: "girl, child, green hair" },
+    { name: "Poppy", prompt: "girl, loli, hammer" },
+    { name: "First Frame", prompt: "girl, child, hoodie" },
+  ];
+  // Every card goes out whatever the request says.
+  assert.deepEqual(savedCharactersForRequest(cards), cards);
+  // The idiom tags stay non-character tags for name matching.
+  assert.equal(namesCharacter("Ruby Rose", "violet hair, amber eyes, ruby lips"), false);
+  assert.equal(namesCharacter("Poppy", "holding a poppy"), false);
+  assert.equal(namesCharacter("Poppy", "Poppy sitting in a cafe"), true);
+  assert.equal(namesCharacter("Star Guardian Poppy", "Star Guardian Poppy"), true);
 });

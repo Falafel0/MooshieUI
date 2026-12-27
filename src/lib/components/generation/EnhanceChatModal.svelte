@@ -21,6 +21,7 @@
   import { generation } from "../../stores/generation.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
   import { promptAssistant } from "../../stores/promptAssistant.svelte.js";
+  import Spinner from "../ui/Spinner.svelte";
   import { architectureLabel, savedCharacters, type SavedCharacter } from "../../stores/savedCharacters.svelte.js";
   import { parseCharacterChatResponse } from "../../utils/characterChat.js";
   import {
@@ -935,7 +936,7 @@
               {/if}
             </div>
             <div class="flex items-center gap-2 text-[11px] text-neutral-400">
-              <span class="inline-block animate-spin">⟳</span>
+              <Spinner size="w-3.5 h-3.5" />
               {promptAssistant.stage === "loading_model"
                 ? locale.t("prompt_assistant.loading_model")
                 : locale.t("prompt_assistant.chat_thinking")}
@@ -1234,18 +1235,6 @@
                     }}
                   />
                   {locale.t("prompt_assistant.nai_keep_artists")}
-                </label>
-                <label class="flex cursor-pointer items-center gap-1.5 text-[10px] text-neutral-300" title={locale.t("prompt_assistant.nai_minor_rule_tooltip")}>
-                  <input
-                    type="checkbox"
-                    class="accent-indigo-500"
-                    checked={generation.naiEnhanceMinorRule}
-                    onchange={(e) => {
-                      generation.naiEnhanceMinorRule = (e.currentTarget as HTMLInputElement).checked;
-                      generation.saveSettings();
-                    }}
-                  />
-                  {locale.t("prompt_assistant.nai_minor_rule")}
                 </label>
               {/if}
               <!-- General Enhance sends memory notes too, so it gets the same switch. -->

@@ -93,6 +93,7 @@ import { translatePromptWeightSyntax } from "../utils/promptWeightSyntax.js";
 import {
   H3_DIFFUSION_MARKERS,
   H3_MAX_REF_IMAGES,
+  H3_MAX_REF_VIDEOS,
   H3_TURBO_DEFAULT_STEPS,
   resolveVideoAcceleration,
   H3_TURBO_MAX_STEPS,
@@ -771,12 +772,6 @@ class GenerationStore {
    */
   naiEnhanceKeepArtists = $state(false);
   /**
-   * Send the keep-minors-non-sexual rule with a V5 enhance whose prompt
-   * mentions a child. On by default; some providers refuse SFW school and
-   * family scenes with it in. The minor + sexual refusal stays either way.
-   */
-  naiEnhanceMinorRule = $state(true);
-  /**
    * What the last NovelAI image Enhance was run with. The Enhance modal opens
    * on these, so someone who always enhances at 1.5x / magnitude 4 is not
    * reset to the defaults every launch. Written only when an enhance is
@@ -1065,7 +1060,7 @@ class GenerationStore {
   guideEndPercent = $state(0.35);
   /** Anima character reference: optional second character (right side). */
   styleRefImage2 = $state<string | null>(null);
-  animaRefMethod = $state<"anima_ref_adapter" | "snapref" | "art_style">("anima_ref_adapter");
+  animaRefMethod = $state<"anima_ref_adapter" | "snapref" | "role_ref_kv" | "art_style">("anima_ref_adapter");
   /** Anima art style: how far each block's channel statistics move towards the picture's (0 to 1). */
   animaArtStyleMatch = $state(0.6);
   /** Anima art style: leave the first quarter of the steps alone to keep the prompt's composition. */
@@ -1073,11 +1068,14 @@ class GenerationStore {
   /** Anima art style: area the picture is shrunk to first, in megapixels (0.5 to 4). */
   animaArtStyleMegapixels = $state(1);
   snaprefAdapter = $state<string | null>(null);
-  snaprefMode = $state<"Character & Style" | "Character">("Character & Style");
+  snaprefMode = $state<"Character & Style" | "Character" | "Style" | "Mix">("Character & Style");
   snaprefFidelity = $state(1);
-  snaprefReferences = $state<{ image: string | null; strength: number }[]>([
+  snaprefTwoCharacters = $state(false);
+  snaprefReferences = $state<{ image: string | null; strength: number; role?: "cs" | "char" | "style" }[]>([
     { image: null, strength: 1 }, { image: null, strength: 1 },
   ]);
+  roleRefKvAdapter = $state<string | null>(null);
+  roleRefKvStrength = $state(1);
   animaRefGuidance = $state(4.5);
   animaRefCorrection = $state("apg");
   facefixEnabled = $state(false);
@@ -1156,6 +1154,10 @@ class GenerationStore {
   videoFirstFrameAsLast = $state(false);
   /** ref2va reference image slots (ComfyUI input filenames); at most 9, holes allowed. */
   videoRefImages = $state<(string | null)[]>(Array(H3_MAX_REF_IMAGES).fill(null));
+  /** ref2va reference video slots (ComfyUI input filenames); at most 3, holes allowed. */
+  videoRefVideos = $state<(string | null)[]>(Array(H3_MAX_REF_VIDEOS).fill(null));
+  /** Pass each reference video's audio track to MiniMaxH3ReferenceToVideo as <Audio N>. */
+  videoRefVideoAudio = $state<boolean>(true);
   /** RIFE 2x frame interpolation. Only ever true once the lazy install has put
    *  the pack and its checkpoint on disk. */
   videoRifeEnabled = $state(false);
@@ -1340,6 +1342,11 @@ class GenerationStore {
     return this.videoRefImages.filter((v): v is string => !!v && !!v.trim());
   }
 
+  /** Non-empty ref2va reference video filenames, in slot order. */
+  get videoRefVideoFilenames(): string[] {
+    return this.videoRefVideos.filter((v): v is string => !!v && !!v.trim());
+  }
+
   /** Whether the required model files for the active local video engine are selected. */
   get videoModelsReady(): boolean {
     if (this.videoEngine === "pan2") {
@@ -1415,6 +1422,7 @@ class GenerationStore {
     if (
       this.videoVariant === "ref2va" &&
       this.videoRefImageFilenames.length === 0 &&
+      this.videoRefVideoFilenames.length === 0 &&
       !isTimelineActive()
     ) {
       return false;
@@ -1435,8 +1443,6 @@ class GenerationStore {
   devModeUnlocked = $state(false);
   /** Developer mode: bypasses checkpoint selector restrictions. Not persisted. */
   devMode = $state(false);
-  /** Show the terminal log panel in the sidebar. Not persisted. */
-  showTerminalLog = $state(false);
 
   /** Raw ModelSpec prediction type signal (e.g. "v", "epsilon"). */
   modelspecPredictionType = $state<string | null>(null);
@@ -2085,7 +2091,7 @@ class GenerationStore {
    * replaced rather than doubled.
    */
   formatArtistTag(tag: string): string {
-    return this.artistTagPrefix + artistTagPromptBody(tag);
+    return this.artistTagPrefix + artistTagPromptBody(tag, { escapeParens: !this.isNovelAi });
   }
 
   /** Character prompts that would actually be sent. */
@@ -3659,6 +3665,16 @@ class GenerationStore {
       while (slots.length < H3_MAX_REF_IMAGES) slots.push(null);
       this.videoRefImages = slots;
     }
+    if (Array.isArray(saved.videoRefVideos)) {
+      const slots = saved.videoRefVideos
+        .slice(0, H3_MAX_REF_VIDEOS)
+        .map((v: unknown) => (typeof v === "string" && v ? v : null));
+      while (slots.length < H3_MAX_REF_VIDEOS) slots.push(null);
+      this.videoRefVideos = slots;
+    }
+    if (saved.videoRefVideoAudio !== undefined) {
+      this.videoRefVideoAudio = saved.videoRefVideoAudio !== false;
+    }
     if (saved.videoRifeEnabled !== undefined) this.videoRifeEnabled = saved.videoRifeEnabled;
     if (saved.videoRifeMultiplier !== undefined)
       this.videoRifeMultiplier = saved.videoRifeMultiplier;
@@ -3788,8 +3804,6 @@ class GenerationStore {
       this.naiEnhanceLanguage = saved.naiEnhanceLanguage;
     if (saved.naiEnhanceKeepArtists !== undefined)
       this.naiEnhanceKeepArtists = saved.naiEnhanceKeepArtists;
-    if (saved.naiEnhanceMinorRule !== undefined)
-      this.naiEnhanceMinorRule = saved.naiEnhanceMinorRule;
     if (isEnhanceScaleChoice(saved.naiEnhanceScaleChoice))
       this.naiEnhanceScaleChoice = saved.naiEnhanceScaleChoice;
     if (typeof saved.naiEnhanceMagnitude === "number")
@@ -3821,22 +3835,35 @@ class GenerationStore {
     if (saved.guideEndPercent !== undefined) this.guideEndPercent = saved.guideEndPercent;
     if (saved.styleRefImage2 !== undefined) this.styleRefImage2 = saved.styleRefImage2;
     this.animaRefMethod =
-      saved.animaRefMethod === "snapref" || saved.animaRefMethod === "art_style"
+      saved.animaRefMethod === "snapref" ||
+      saved.animaRefMethod === "role_ref_kv" ||
+      saved.animaRefMethod === "art_style"
         ? saved.animaRefMethod
         : "anima_ref_adapter";
     if (typeof saved.animaArtStyleMatch === "number") this.animaArtStyleMatch = Math.max(0, Math.min(1, saved.animaArtStyleMatch));
     if (typeof saved.animaArtStyleRestyle === "boolean") this.animaArtStyleRestyle = saved.animaArtStyleRestyle;
     if (typeof saved.animaArtStyleMegapixels === "number") this.animaArtStyleMegapixels = Math.max(0.5, Math.min(4, saved.animaArtStyleMegapixels));
     if (saved.snaprefAdapter !== undefined) this.snaprefAdapter = saved.snaprefAdapter;
-    if (saved.snaprefMode === "Character" || saved.snaprefMode === "Character & Style") this.snaprefMode = saved.snaprefMode;
+    if (
+      saved.snaprefMode === "Character" ||
+      saved.snaprefMode === "Character & Style" ||
+      saved.snaprefMode === "Style" ||
+      saved.snaprefMode === "Mix"
+    ) {
+      this.snaprefMode = saved.snaprefMode;
+    }
     if (typeof saved.snaprefFidelity === "number") this.snaprefFidelity = Math.max(0, Math.min(1, saved.snaprefFidelity));
+    if (typeof saved.snaprefTwoCharacters === "boolean") this.snaprefTwoCharacters = saved.snaprefTwoCharacters;
     if (Array.isArray(saved.snaprefReferences)) {
       this.snaprefReferences = saved.snaprefReferences.slice(0, 8).map((r: any) => ({
         image: typeof r?.image === "string" ? r.image : null,
         strength: typeof r?.strength === "number" ? Math.max(0, Math.min(2, r.strength)) : 1,
+        ...(r?.role === "cs" || r?.role === "char" || r?.role === "style" ? { role: r.role } : {}),
       }));
       while (this.snaprefReferences.length < 2) this.snaprefReferences = [...this.snaprefReferences, { image: null, strength: 1 }];
     }
+    if (saved.roleRefKvAdapter !== undefined) this.roleRefKvAdapter = saved.roleRefKvAdapter;
+    if (typeof saved.roleRefKvStrength === "number") this.roleRefKvStrength = Math.max(0, Math.min(2, saved.roleRefKvStrength));
     if (saved.animaRefGuidance !== undefined) this.animaRefGuidance = saved.animaRefGuidance;
     if (saved.animaRefCorrection) this.animaRefCorrection = saved.animaRefCorrection;
     if (saved.facefixEnabled !== undefined) this.facefixEnabled = saved.facefixEnabled;
@@ -4051,7 +4078,10 @@ class GenerationStore {
         snaprefAdapter: this.snaprefAdapter,
         snaprefMode: this.snaprefMode,
         snaprefFidelity: this.snaprefFidelity,
+        snaprefTwoCharacters: this.snaprefTwoCharacters,
         snaprefReferences: this.snaprefReferences,
+        roleRefKvAdapter: this.roleRefKvAdapter,
+        roleRefKvStrength: this.roleRefKvStrength,
         animaRefGuidance: this.animaRefGuidance,
         animaRefCorrection: this.animaRefCorrection,
         facefixEnabled: this.facefixEnabled,
@@ -4098,6 +4128,8 @@ class GenerationStore {
         videoLastFrameAspect: this.videoLastFrameAspect,
         videoFirstFrameAsLast: this.videoFirstFrameAsLast,
         videoRefImages: this.videoRefImages,
+        videoRefVideos: this.videoRefVideos,
+        videoRefVideoAudio: this.videoRefVideoAudio,
         videoRifeEnabled: this.videoRifeEnabled,
         videoRifeMultiplier: this.videoRifeMultiplier,
         videoRifeScaleFactor: this.videoRifeScaleFactor,
@@ -4139,7 +4171,6 @@ class GenerationStore {
         showNovelaiUsage: this.showNovelaiUsage,
         naiEnhanceLanguage: this.naiEnhanceLanguage,
         naiEnhanceKeepArtists: this.naiEnhanceKeepArtists,
-        naiEnhanceMinorRule: this.naiEnhanceMinorRule,
         naiEnhanceScaleChoice: this.naiEnhanceScaleChoice,
         naiEnhanceMagnitude: this.naiEnhanceMagnitude,
       });
@@ -4275,7 +4306,10 @@ class GenerationStore {
       snaprefAdapter: this.snaprefAdapter,
       snaprefMode: this.snaprefMode,
       snaprefFidelity: this.snaprefFidelity,
+      snaprefTwoCharacters: this.snaprefTwoCharacters,
       snaprefReferences: this.snaprefReferences,
+      roleRefKvAdapter: this.roleRefKvAdapter,
+      roleRefKvStrength: this.roleRefKvStrength,
       animaRefGuidance: this.animaRefGuidance,
       animaRefCorrection: this.animaRefCorrection,
       facefixEnabled: this.facefixEnabled,
@@ -4322,6 +4356,8 @@ class GenerationStore {
       videoLastFrameAspect: this.videoLastFrameAspect,
       videoFirstFrameAsLast: this.videoFirstFrameAsLast,
       videoRefImages: this.videoRefImages,
+      videoRefVideos: this.videoRefVideos,
+      videoRefVideoAudio: this.videoRefVideoAudio,
       videoRifeEnabled: this.videoRifeEnabled,
       videoRifeMultiplier: this.videoRifeMultiplier,
       videoRifeScaleFactor: this.videoRifeScaleFactor,
@@ -4363,7 +4399,6 @@ class GenerationStore {
       showNovelaiUsage: this.showNovelaiUsage,
       naiEnhanceLanguage: this.naiEnhanceLanguage,
       naiEnhanceKeepArtists: this.naiEnhanceKeepArtists,
-      naiEnhanceMinorRule: this.naiEnhanceMinorRule,
       naiEnhanceScaleChoice: this.naiEnhanceScaleChoice,
       naiEnhanceMagnitude: this.naiEnhanceMagnitude,
     };
@@ -4460,7 +4495,11 @@ class GenerationStore {
         steps: this.novelAiFaceDetailSteps,
       },
       multi_char_pr: { ...this.novelaiSettings.multi_char_pr },
-      characters,
+      characters: characters.map((c) => ({
+        ...c,
+        prompt: translatePromptWeightSyntax(c.prompt, "novelai"),
+        negative_prompt: translatePromptWeightSyntax(c.negative_prompt, "novelai"),
+      })),
       model: this.checkpoint,
       action,
       outpaint_upscale_2x: false,
@@ -5387,7 +5426,10 @@ class GenerationStore {
       snapref_adapter: this.snaprefAdapter,
       snapref_mode: this.snaprefMode,
       snapref_fidelity: this.snaprefFidelity,
+      snapref_two_characters: this.snaprefTwoCharacters,
       snapref_references: this.snaprefReferences,
+      role_ref_kv_adapter: this.roleRefKvAdapter,
+      role_ref_kv_strength: this.roleRefKvStrength,
       anima_ref_guidance: this.animaRefGuidance,
       anima_ref_correction: this.animaRefCorrection,
       anima_teacache_enabled: this.animaTeacacheEnabled,
@@ -5441,6 +5483,13 @@ class GenerationStore {
         this.videoEngine === "minimax_h3" && this.videoVariant === "ref2va"
           ? this.videoRefImageFilenames
           : [],
+      video_ref_videos:
+        this.videoEngine === "minimax_h3" &&
+        this.videoVariant === "ref2va" &&
+        !this.videoUseComfyCloud
+          ? this.videoRefVideoFilenames
+          : [],
+      video_ref_video_audio: this.videoRefVideoAudio,
       video_rife_enabled: this.videoRifeEnabled,
       video_rife_multiplier: this.videoRifeMultiplier,
       video_rife_scale_factor: this.videoRifeScaleFactor,

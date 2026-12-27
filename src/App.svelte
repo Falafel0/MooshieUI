@@ -1,5 +1,6 @@
 <script lang="ts">
   import { portal } from "./lib/utils/portal.js";
+  import Spinner from "./lib/components/ui/Spinner.svelte";
   import { onMount, onDestroy, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import {
@@ -104,6 +105,9 @@
   import { promptAssistant } from "./lib/stores/promptAssistant.svelte.js";
   import { notifications } from "./lib/stores/notifications.svelte.js";
   import NotificationBell from "./lib/components/ui/NotificationBell.svelte";
+  import TerminalLog from "./lib/components/ui/TerminalLog.svelte";
+  import { terminalLog } from "./lib/stores/terminalLog.svelte.js";
+  import { formatExecutionErrorSummary } from "./lib/utils/terminalLog.js";
   import ShortcutCheatSheetModal from "./lib/components/ui/ShortcutCheatSheetModal.svelte";
   import { shortcuts } from "./lib/stores/shortcuts.svelte.js";
   import { formatCombo, isTypingTarget } from "./lib/utils/shortcuts.js";
@@ -620,6 +624,13 @@
     if (shortcuts.matches("global.cheat_sheet", e)) {
       e.preventDefault();
       shortcuts.openCheatSheet();
+      return;
+    }
+    if (shortcuts.matches("global.terminal_log", e)) {
+      if (terminalLog.canView) {
+        e.preventDefault();
+        terminalLog.toggle();
+      }
     }
   }
 
@@ -1035,6 +1046,11 @@
   let authChecked = $state(false);
   let userRole = $state<"admin" | "moderator" | "user" | "anonymous">("admin");
   let canUseModelhub = $state(true);
+
+  $effect(() => {
+    terminalLog.canView =
+      isTauri || (authChecked && (userRole === "admin" || userRole === "moderator"));
+  });
   let loginUser = $state("");
   let loginPass = $state("");
   let loginError = $state<string | null>(null);
@@ -3230,6 +3246,12 @@
         currentPage = page;
       },
       openPicker: (req: ExtensionPickerRequest) => {
+        if (extensionPicker?.tempFilename === req.tempFilename) {
+          if (req.previewUrl.startsWith("blob:")) {
+            URL.revokeObjectURL(req.previewUrl);
+          }
+          return;
+        }
         closeExtensionPicker();
         extensionPicker = req;
       },
@@ -3559,6 +3581,7 @@
         if (appDestroyed) {
           unlisten();
         } else {
+          unlistenExtensionAction?.();
           unlistenExtensionAction = unlisten;
         }
       }),
@@ -3829,6 +3852,7 @@
         if (data.persisted === false) {
           const rawPath = typeof data.video_path === "string" ? data.video_path : null;
           if (!rawPath) return;
+          progress.clearError();
           progress.addPendingVideo(rawPath, {
             fps: videoFps ?? null,
             frameCount: typeof data.frame_count === "number" ? data.frame_count : 0,
@@ -3860,6 +3884,7 @@
 
         // Play it in the progress preview. The gallery URL is Range-served, so
         // the preview never buffers the whole clip.
+        progress.clearError();
         progress.lastOutputVideo = await gallery.loadFullImage(videoFilename);
         progress.lastOutputVideoFps = videoFps ?? null;
         progress.lastOutputVideoFilename = videoFilename;
@@ -3956,6 +3981,7 @@
       }),
       ipcListen("comfyui:execution_error", (event: any) => {
         const data = event.payload;
+        terminalLog.noteError();
         if (music.handleEvent("execution_error", data)) return;
         if (model3d.handleEvent("execution_error", data)) return;
         console.error("Execution error:", event.payload);
@@ -3973,7 +3999,32 @@
           generation.styleReferenceImage = null;
           generation.saveSettings();
         }
-        gallery.showToast(toastMsg, "error", classified.durationMs ? { durationMs: classified.durationMs } : false);
+        const failedItem = data.prompt_id
+          ? progress.pendingPrompts.find((p: any) => p.promptId === data.prompt_id)
+          : progress.activePrompt ?? progress.pendingPrompts[0];
+        const summary = formatExecutionErrorSummary(data, toastMsg);
+        progress.setError({
+          message: toastMsg,
+          detail: summary.detail && summary.detail !== toastMsg ? summary.detail : undefined,
+          nodeType: summary.nodeType,
+          mode: failedItem?.mode,
+          timestamp: Date.now(),
+        });
+        notifications.addLocalNotification({
+          title: locale.t("notifications.generation_failed.title"),
+          body: summary.detail && summary.detail !== toastMsg ? `${toastMsg}\n\n${summary.detail}` : toastMsg,
+          kind: "error",
+          action: "open_logs",
+        });
+        gallery.showToast(toastMsg, "error", {
+          durationMs: Math.max(classified.durationMs ?? 8000, 8000),
+          ...(terminalLog.canView
+            ? {
+                actionLabel: locale.t("terminal.view_logs"),
+                onAction: () => terminalLog.openLog("comfyui"),
+              }
+            : {}),
+        });
         void maybeOsNotify(
           locale.t("notifications.os.generation_error.title"),
           locale.t("notifications.os.generation_error.body"),
@@ -4011,6 +4062,13 @@
         // Image success is handled via executing node=null.
       }),
       ipcListen("comfyui:oom_restart", () => {
+        terminalLog.noteError();
+        notifications.addLocalNotification({
+          title: locale.t("notifications.oom_restart.title"),
+          body: locale.t("settings.performance.oom_restarting_toast"),
+          kind: "warning",
+          action: "open_logs",
+        });
         gallery.showToast(locale.t("settings.performance.oom_restarting_toast"), "warning", {
           durationMs: 6000,
         });
@@ -4101,12 +4159,30 @@
                   generation.styleReferenceImage = null;
                   generation.saveSettings();
                 }
-                gallery.showToast(
-                  failedStyleTransfer
-                    ? locale.t("generation.style_transfer.failed_no_output")
-                    : locale.t("app.generation_lost"),
-                  "error",
-                );
+                const lostMsg = failedStyleTransfer
+                  ? locale.t("generation.style_transfer.failed_no_output")
+                  : locale.t("app.generation_lost");
+                progress.setError({
+                  message: lostMsg,
+                  mode: item.mode,
+                  timestamp: Date.now(),
+                });
+                terminalLog.noteError();
+                notifications.addLocalNotification({
+                  title: locale.t("notifications.generation_lost.title"),
+                  body: lostMsg,
+                  kind: "error",
+                  action: "open_logs",
+                });
+                gallery.showToast(lostMsg, "error", {
+                  durationMs: 8000,
+                  ...(terminalLog.canView
+                    ? {
+                        actionLabel: locale.t("terminal.view_logs"),
+                        onAction: () => terminalLog.openLog("comfyui"),
+                      }
+                    : {}),
+                });
                 // Recovery found nothing to show. A no-op for anything that
                 // isn't this prompt's Style Creator card, but without it the
                 // card's spinner would run forever.
@@ -4426,22 +4502,21 @@
     </defs>
   </svg>
 
-  <!-- Sidebar column: logo panel + nav -->
-  <div class="flex w-14 shrink-0 flex-col gap-1.5 self-stretch md:gap-3">
-    <div
-      class="theme-logo-panel flex shrink-0 items-center justify-center border-r border-neutral-800 bg-neutral-900 px-1.5 py-2 md:rounded-2xl md:border md:shadow-2xl md:shadow-black/30"
+  <!-- Sidebar column: unified nav rail -->
+  <div class="flex w-14 shrink-0 flex-col self-stretch">
+    <nav
+      class="flex min-h-0 flex-1 flex-col items-stretch gap-1.5 border-r border-neutral-800 bg-neutral-900 px-1.5 py-2.5 md:rounded-2xl md:border"
     >
       <div
-        class="flex size-8 items-center justify-center rounded-lg bg-neutral-800/60 text-neutral-400"
-        title={locale.t("app.theme_logo")}
+        class="theme-logo-panel mx-auto mb-0.5 flex shrink-0 items-center justify-center border-b border-neutral-800 pb-2 w-full"
       >
-        <img src={themeLogoUrl} alt={locale.t("app.theme_logo")} class="size-7 rounded-md object-contain" />
+        <div
+          class="flex size-8 items-center justify-center rounded-lg bg-neutral-800/60 text-neutral-400"
+          title={locale.t("app.theme_logo")}
+        >
+          <img src={themeLogoUrl} alt={locale.t("app.theme_logo")} class="size-7 rounded-md object-contain" />
+        </div>
       </div>
-    </div>
-
-    <nav
-      class="flex min-h-0 flex-1 flex-col items-stretch gap-1.5 border-r border-neutral-800 bg-neutral-900 px-1.5 py-3 md:rounded-2xl md:border md:shadow-2xl md:shadow-black/30"
-    >
     <div class="relative mx-auto">
       <button
         class="w-8 h-8 rounded-lg flex items-center justify-center transition-colors {currentPage ===
@@ -4716,6 +4791,40 @@
 
     <NotificationBell onOpenSettings={() => (currentPage = "settings")} />
 
+    {#if terminalLog.canView}
+      <button
+        type="button"
+        class="relative w-8 h-8 rounded-lg flex items-center justify-center transition-colors mx-auto {terminalLog.open
+          ? 'bg-indigo-600 text-white'
+          : 'text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200'}"
+        onclick={() => terminalLog.toggle()}
+        aria-pressed={terminalLog.open}
+        title="{locale.t('nav.logs')} ({formatCombo(shortcuts.effectiveCombo('global.terminal_log'))})"
+        aria-label={locale.t('nav.logs')}
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          class="w-4.5 h-4.5"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <polyline points="4 17 10 11 4 5" />
+          <line x1="12" y1="19" x2="20" y2="19" />
+        </svg>
+        {#if terminalLog.unreadErrors > 0 && !terminalLog.open}
+          <span
+            class="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-red-500 ring-2 ring-neutral-900 pointer-events-none"
+            aria-hidden="true"
+          ></span>
+        {/if}
+      </button>
+    {/if}
+
     <!-- Keyboard shortcuts cheat sheet -->
     <button
       type="button"
@@ -4810,11 +4919,11 @@
   <!-- The Generate page draws its own cards (side panels, preview, drawer), so it skips the frame. -->
   <main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden {currentPage === 'generate'
     ? ''
-    : 'md:rounded-2xl md:border md:border-neutral-800 md:bg-neutral-900 md:p-1 md:shadow-2xl md:shadow-black/30'}">
+    : 'md:rounded-2xl md:border md:border-neutral-800 md:bg-neutral-950'}">
     <UpdateNotification {userRole} />
     <DownloadBanner />
     {@render startupBanner(false)}
-    <div class="relative flex-1 overflow-hidden md:min-h-0 {currentPage === 'generate' ? '' : 'md:rounded-xl md:bg-neutral-950'}" inert={startup.locked}>
+    <div class="relative flex-1 overflow-hidden md:min-h-0" inert={startup.locked}>
     {#if currentPage === "generate"}
       <GenerationPage />
     {:else if currentPage === "music"}
@@ -4844,6 +4953,9 @@
     {/if}
     </div>
   </main>
+  {#if terminalLog.canView && terminalLog.open}
+    <TerminalLog onclose={() => terminalLog.close()} />
+  {/if}
   </div>
 </div>
 <MusicBottomPlayer onOpen={() => { music.view = "generate"; currentPage = "music"; }} />
@@ -5679,7 +5791,7 @@
         />
       {:else if gallery.lightboxLoading}
         <div class="flex items-center justify-center">
-          <div class="w-8 h-8 border-2 border-neutral-500 border-t-indigo-400 rounded-full animate-spin"></div>
+          <Spinner size="w-8 h-8" class="text-indigo-400" />
         </div>
       {/if}
 

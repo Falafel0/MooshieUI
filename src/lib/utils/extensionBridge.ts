@@ -236,23 +236,15 @@ export async function dispatchExtensionImageTarget(
     }
 
     case "character": {
-      const thumbs = await blobToCharacterThumbnail(blob);
-      const arch = savedCharacters.currentArchitecture ?? "anima";
-      savedCharacters.saveExtracted(
-        [
-          {
-            name: filenameStem(filename, "Character"),
-            prompt: "",
-            negative: "",
-            thumbnail: thumbs?.thumbnail ?? null,
-            reference: thumbs?.reference ?? null,
-            usePreciseReference: !!thumbs,
-          },
-        ],
-        arch,
-      );
-      callbacks.navigate("characters");
-      gallery.showToast(locale.t("extension_import.loaded_character"), "success");
+      if (generation.mode === "video") {
+        generation.mode = "txt2img";
+        generation.saveSettings();
+      }
+      savedCharacters.requestImageExtract(new Uint8Array(bytes), filename);
+      callbacks.navigate("generate");
+      await tick();
+      window.dispatchEvent(new CustomEvent("mooshie:open-characters-panel"));
+      gallery.showToast(locale.t("extension_import.loaded_character"), "info");
       return true;
     }
 
@@ -388,6 +380,9 @@ export async function dispatchExtensionImageTarget(
   }
 }
 
+const MAX_SEEN_TEMP_FILES = 64;
+const seenExtensionTempFiles = new Set<string>();
+
 /** Handle an incoming `mooshieui:extension-action` IPC/SSE payload. */
 export async function handleExtensionAction(
   payload: ExtensionActionPayload,
@@ -405,6 +400,13 @@ export async function handleExtensionAction(
       }
 
       if (!payload.temp_filename) return;
+      if (seenExtensionTempFiles.has(payload.temp_filename)) return;
+      if (seenExtensionTempFiles.size >= MAX_SEEN_TEMP_FILES) {
+        const oldest = seenExtensionTempFiles.values().next().value;
+        if (oldest) seenExtensionTempFiles.delete(oldest);
+      }
+      seenExtensionTempFiles.add(payload.temp_filename);
+
       const bytes = await loadExtensionTempBytes(payload.temp_filename);
       const filename = payload.filename || "extension_import.png";
       const mimeType = inferImageMime(filename, payload.mime_type);

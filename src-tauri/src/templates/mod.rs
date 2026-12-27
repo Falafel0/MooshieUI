@@ -207,18 +207,26 @@ pub fn validate_generation_params(params: &GenerationParams) -> Result<(), Strin
                 .video_timeline_data
                 .as_deref()
                 .is_some_and(|data| !data.trim().is_empty());
-            let ref_count = params
+            let ref_image_count = params
                 .video_ref_images
                 .iter()
                 .filter(|s| !s.trim().is_empty())
                 .count();
-            if ref_count == 0 && !timeline_drives {
+            let ref_video_count = params
+                .video_ref_videos
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .count();
+            if ref_image_count == 0 && ref_video_count == 0 && !timeline_drives {
                 return Err(
-                    "Reference-to-video needs at least one reference image — please upload one before generating.".into(),
+                    "Reference-to-video needs at least one reference image or video — please upload one before generating.".into(),
                 );
             }
-            if ref_count > 9 {
+            if ref_image_count > 9 {
                 return Err("Reference-to-video supports at most 9 reference images.".into());
+            }
+            if ref_video_count > 3 {
+                return Err("Reference-to-video supports at most 3 reference videos.".into());
             }
         }
         return Ok(());
@@ -399,8 +407,10 @@ pub fn validate_generation_params(params: &GenerationParams) -> Result<(), Strin
             ));
         }
         style_ref::validate_snapref(params)?;
+        style_ref::validate_role_ref_kv(params)?;
         style_ref::validate_anima_art_style(params)?;
         if !style_ref::snapref_active(params)
+            && !style_ref::role_ref_kv_active(params)
             && params
                 .style_ref_image
                 .as_deref()
@@ -3449,6 +3459,7 @@ mod tests {
             params.snapref_references = vec![crate::comfyui::types::SnapRefReference {
                 image: Some("character.png".into()),
                 strength: 1.0,
+                role: None,
             }];
             params.anima_teacache_enabled = true;
             assert!(validate_generation_params(&params).is_ok());
@@ -3802,5 +3813,31 @@ mod tests {
             sol_obj[guider_id]["inputs"]["model"],
             json!([sparse_sol[0].0, 0])
         );
+    }
+
+    #[test]
+    fn ref2va_validation_accepts_reference_video_and_enforces_limits() {
+        let mut p = pausable_params();
+        p.mode = "video".into();
+        p.video_engine = "minimax_h3".into();
+        p.video_variant = "ref2va".into();
+        p.video_duration_seconds = 5.0;
+        p.video_diffusion_model = Some("minimax_h3_ref2va_nvfp4.safetensors".into());
+        p.video_clip_model = Some("qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors".into());
+        p.video_vae_model = Some("minimax_h3_video_vae_fp16.safetensors".into());
+        p.video_audio_vae_model = Some("minimax_h3_audio_vae_fp32.safetensors".into());
+
+        assert!(validate_generation_params(&p).is_err());
+
+        p.video_ref_videos = vec!["clip.mp4".into()];
+        validate_generation_params(&p).expect("a reference video satisfies ref2va without images");
+
+        p.video_ref_videos = vec![
+            "1.mp4".into(),
+            "2.mp4".into(),
+            "3.mp4".into(),
+            "4.mp4".into(),
+        ];
+        assert!(validate_generation_params(&p).is_err());
     }
 }

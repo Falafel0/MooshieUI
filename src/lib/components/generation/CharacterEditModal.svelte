@@ -10,6 +10,7 @@
   import { untrack } from "svelte";
   import { portal } from "../../utils/portal.js";
   import { enhanceChat } from "../../stores/enhanceChat.svelte.js";
+  import Spinner from "../ui/Spinner.svelte";
   import { gallery, isVideoImage } from "../../stores/gallery.svelte.js";
   import { generation } from "../../stores/generation.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
@@ -75,10 +76,11 @@
     /** Memory changes to review on opening, from Update. */
     suggestions?: MemoryChange[];
     ongenerateref?: (character: SavedCharacter) => void;
+    ondelete?: (character: SavedCharacter) => void;
     onclose: () => void;
   }
 
-  let { character, tab: startTab = "details", suggestions = [], ongenerateref, onclose }: Props = $props();
+  let { character, tab: startTab = "details", suggestions = [], ongenerateref, ondelete, onclose }: Props = $props();
 
   // Mounted once per edit, so the card is read once on purpose: the draft is
   // compared against what it was when the editor opened.
@@ -773,7 +775,7 @@
                 onclick={() => ongenerateref(liveCard)}
               >
                 {#if portraitGenerating}
-                  <svg class="w-3 h-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-6.22-8.56" stroke-linecap="round"/></svg>
+                  <Spinner size="w-3 h-3" />
                 {/if}
                 {locale.t("characters.references.generate")}
               </button>
@@ -1152,7 +1154,7 @@
                     disabled={!canWrite}
                   >
                     {#if remembering}
-                      <svg class="w-3 h-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-6.22-8.56" stroke-linecap="round"/></svg>
+                      <Spinner size="w-3 h-3" />
                     {/if}
                     {locale.t("characters.memory.write_button")}
                   </button>
@@ -1244,7 +1246,7 @@
             title={locale.t(promptAssistant.canUseMemory ? "characters.memory.remember_tip" : "characters.memory.needs_external")}
           >
             {#if remembering}
-              <svg class="w-3 h-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-6.22-8.56" stroke-linecap="round"/></svg>
+              <Spinner size="w-3 h-3" />
             {/if}
             {locale.t("characters.memory.remember")}
           </button>
@@ -1252,18 +1254,27 @@
       {/if}
     </div>
 
-    <div class="flex items-center justify-end gap-2 border-t border-neutral-800 px-5 py-3">
-      <button
-        type="button"
-        class="px-3 py-1.5 text-xs rounded text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800"
-        onclick={close}
-      >{locale.t("common.cancel")}</button>
-      <button
-        type="button"
-        class="px-3 py-1.5 text-xs font-medium rounded bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40 disabled:cursor-not-allowed"
-        disabled={!canSave}
-        onclick={save}
-      >{locale.t("common.save")}</button>
+    <div class="flex items-center {ondelete ? 'justify-between' : 'justify-end'} gap-2 border-t border-neutral-800 px-5 py-3">
+      {#if ondelete}
+        <button
+          type="button"
+          class="px-3 py-1.5 text-xs rounded border border-red-500/40 text-red-400 hover:bg-red-500/15 hover:text-red-300 transition-colors"
+          onclick={() => { ondelete(liveCard); onclose(); }}
+        >{locale.t("characters.delete")}</button>
+      {/if}
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="px-3 py-1.5 text-xs rounded text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800"
+          onclick={close}
+        >{locale.t("common.cancel")}</button>
+        <button
+          type="button"
+          class="px-3 py-1.5 text-xs font-medium rounded bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40 disabled:cursor-not-allowed"
+          disabled={!canSave}
+          onclick={save}
+        >{locale.t("common.save")}</button>
+      </div>
     </div>
     <input
       bind:this={importInput}
