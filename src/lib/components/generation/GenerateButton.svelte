@@ -119,7 +119,6 @@
   let queueButtonEl = $state<HTMLButtonElement | null>(null);
   let generateButtonEl = $state<HTMLButtonElement | null>(null);
   let blockerPopoverOpen = $state(false);
-  let dismissedTurboKey = $state<string | null>(null);
   let downloadingBlockerKey = $state<string | null>(null);
   let blockerActionError = $state<string | null>(null);
   let autoStartPending = $state(false);
@@ -1276,13 +1275,6 @@
   const stitchingPr = $derived(novelai.stitchPrJob !== null);
   const buttonDisabled = $derived((!canGenerate && !hasBlockers) || enhanceRecipes.isApplyingAtGenerate || stitchingPr);
 
-  const activeTurboWarning = $derived.by(() => {
-    const w = blockerReport.warnings[0] ?? null;
-    if (!w) return null;
-    const key = `${w.loraName}::${w.currentCfg}`;
-    return dismissedTurboKey === key ? null : w;
-  });
-
   function syncBlockerPosition() {
     if (typeof window !== "undefined") {
       blockerViewportWidth = window.innerWidth;
@@ -1455,14 +1447,6 @@
     } finally {
       if (downloadingBlockerKey === key) downloadingBlockerKey = null;
     }
-  }
-
-  function applyTurboRecommendation() {
-    const w = activeTurboWarning;
-    if (!w) return;
-    generation.cfg = w.recommendedCfg;
-    generation.steps = w.recommendedSteps;
-    generation.saveSettings();
   }
 
   /**
@@ -1656,35 +1640,6 @@
         <option value="__comfy_cloud__">{locale.t("generation.video.comfy_cloud_gpu_option")}</option>
       {/if}
     </select>
-  </div>
-{/if}
-
-{#if activeTurboWarning}
-  <div class="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-200">
-    <span class="min-w-0 flex-1 truncate" title={activeTurboWarning.loraName}>
-      {locale.t("generation.turbo_lora.high_cfg", { cfg: String(activeTurboWarning.currentCfg) })}
-    </span>
-    <button
-      type="button"
-      onclick={applyTurboRecommendation}
-      class="shrink-0 rounded bg-amber-500/20 px-2 py-0.5 font-medium text-amber-100 transition-colors hover:bg-amber-500/35"
-    >
-      {locale.t("generation.turbo_lora.apply", {
-        cfg: String(activeTurboWarning.recommendedCfg),
-        steps: String(activeTurboWarning.recommendedSteps),
-      })}
-    </button>
-    <button
-      type="button"
-      onclick={() => {
-        dismissedTurboKey = `${activeTurboWarning.loraName}::${activeTurboWarning.currentCfg}`;
-      }}
-      class="shrink-0 rounded px-1 text-amber-300/70 transition-colors hover:bg-amber-500/20 hover:text-amber-100"
-      aria-label={locale.t("common.close")}
-      title={locale.t("common.close")}
-    >
-      ×
-    </button>
   </div>
 {/if}
 

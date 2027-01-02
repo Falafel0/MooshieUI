@@ -2081,26 +2081,13 @@
       generation.vae = rec.vaeModel ? resolvedFilename(rec.vaeModel) : "";
     }
 
-    // Apply saved memory when available, else curated auto-settings / family preset
+    // Restore saved per-model memory only when explicitly opted in; never force-override user params.
     const restored = generation.restoreModelMemoryForCurrent({ notify: true });
-    if (restored) {
-      autocomplete.notifyModelChanged(generation.isAnima);
-      generation.saveSettings();
-    } else if (rec.autoSettings) {
-      if (rec.autoSettings.steps !== undefined) generation.steps = rec.autoSettings.steps;
-      if (rec.autoSettings.cfg !== undefined) generation.cfg = rec.autoSettings.cfg;
-      if (rec.autoSettings.samplerName !== undefined) generation.samplerName = rec.autoSettings.samplerName;
-      if (rec.autoSettings.scheduler !== undefined) generation.scheduler = rec.autoSettings.scheduler;
-      if (rec.autoSettings.upscaleSteps !== undefined) generation.upscaleSteps = rec.autoSettings.upscaleSteps;
-      if (rec.autoSettings.upscaleDenoise !== undefined) generation.upscaleDenoise = rec.autoSettings.upscaleDenoise;
-      if (rec.autoSettings.facefixSteps !== undefined) generation.facefixSteps = rec.autoSettings.facefixSteps;
-      // Still notify autocomplete about model change (applyModelSpecificPreset won't run)
-      autocomplete.notifyModelChanged(generation.isAnima);
-      generation.saveSettings();
-    } else {
+    if (!restored) {
       generation.applyModelSpecificPreset();
-      generation.saveSettings();
     }
+    autocomplete.notifyModelChanged(generation.isAnima);
+    generation.saveSettings();
   }
 
   /** Display name for the current model */

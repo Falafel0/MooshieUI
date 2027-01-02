@@ -1283,7 +1283,7 @@ class GenerationStore {
   /** When true, checkpoint/model swaps never overwrite width/height, regardless of advancedMode. */
   resolutionLocked = $state(false);
   /** When true, saves and restores generation parameters + LoRAs per model. */
-  rememberModelParams = $state(true);
+  rememberModelParams = $state(false);
   private _modelParamMemory: ModelParamMemoryMap = {};
   private _restoredMemoryModelKey: string | null = null;
   private _memoryRestoredListeners = new Set<
@@ -3101,7 +3101,7 @@ class GenerationStore {
       this.selectComfyPartnerModel(this.checkpoint, { skipSavePrevious: true, restoreMemory: false });
       return;
     }
-    this.applyModelSpecificPreset();
+    this.applyModelSpecificPreset(false, true);
     this.saveSettings();
   }
 
@@ -3167,11 +3167,6 @@ class GenerationStore {
       ...this.novelaiSettings,
       sampler: toNovelAiSampler(this.novelaiSettings.sampler),
     };
-    // Applied unconditionally rather than through `applyModelSpecificPreset`:
-    // its Advanced Mode escape hatch preserves the user's params on a swap, and
-    // a local model's steps and CFG are simply wrong for NovelAI.
-    this.steps = NOVELAI_DEFAULTS.steps;
-    this.cfg = NOVELAI_DEFAULTS.cfg;
     // NovelAI rejects any dimension off a 64px grid. Snapping here rather than
     // only in DimensionControls covers the panel being collapsed or unmounted,
     // and a local model is happy on the coarser grid too.
@@ -3579,13 +3574,12 @@ class GenerationStore {
    * `keepSize` is set on a mode switch: only the sampling changes, the size
    * the user has in that mode stays.
    */
-  applyModelSpecificPreset(keepSize = false) {
+  applyModelSpecificPreset(keepSize = false, force = false) {
     // Autocomplete tag-set sync on model-family change is handled by an
     // $effect in App.svelte (stores must not import each other).
 
-    // Only apply defaults when the selected model actually changed. Metadata
-    // reloads for the same model (page remount on tab switch, app restart)
-    // must not clobber settings the user has tweaked since.
+    // Never overwrite user-tuned generation parameters on model or mode switches;
+    // only apply family defaults when explicitly forced (e.g. resetting model memory).
     const presetKey = [
       this.useSplitModel && this.diffusionModel ? `dm:${this.diffusionModel}` : `cp:${this.checkpoint}`,
       this.modelFamily,
@@ -3597,24 +3591,11 @@ class GenerationStore {
     ]
       .filter((part) => part !== null)
       .join("|");
-    if (presetKey === this.modelPresetAppliedKey) return;
-    if (
-      !keepSize &&
-      this.rememberModelParams &&
-      this._restoredMemoryModelKey &&
-      this.currentParamMemoryKey() === this._restoredMemoryModelKey
-    ) {
+    if (presetKey === this.modelPresetAppliedKey && !force) return;
+    if (!force) {
       this.modelPresetAppliedKey = presetKey;
       return;
     }
-    const isFirstPresetApplication = !this.modelPresetAppliedKey;
-    // Advanced Mode: after the first-ever application, preserve the user's generation
-    // params on checkpoint swaps. Family/metadata detection runs separately in
-    // applyModelMetadata(); only the param writes below are skipped.
-    // Record the key only once the preset is actually applied (below) — recording
-    // it here would let the idempotency guard suppress the preset forever if the
-    // user later disables Advanced Mode on the same model.
-    if (this.advancedMode && !isFirstPresetApplication) return;
 
     this.modelPresetAppliedKey = presetKey;
 
@@ -4456,8 +4437,8 @@ class GenerationStore {
     if (saved.manualSaveMode !== undefined) this.manualSaveMode = saved.manualSaveMode;
     if (saved.advancedMode !== undefined) this.advancedMode = saved.advancedMode;
     if (saved.resolutionLocked !== undefined) this.resolutionLocked = saved.resolutionLocked;
-    if (typeof saved.rememberModelParams === "boolean") {
-      this.rememberModelParams = saved.rememberModelParams;
+    if (typeof saved.rememberModelParamsOptIn === "boolean") {
+      this.rememberModelParams = saved.rememberModelParamsOptIn;
     }
     if (Array.isArray(saved.autoSaveDirs)) this.autoSaveDirs = saved.autoSaveDirs;
     if (saved.regionalPromptStrategy === "conditioning" || saved.regionalPromptStrategy === "inpaint_chain") {
@@ -4663,7 +4644,7 @@ class GenerationStore {
         manualSaveMode: this.manualSaveMode,
         advancedMode: this.advancedMode,
         resolutionLocked: this.resolutionLocked,
-        rememberModelParams: this.rememberModelParams,
+        rememberModelParamsOptIn: this.rememberModelParams,
         autoSaveDirs: this.autoSaveDirs,
         regionalPrompts: this.regionalPrompts,
         regionalPromptStrategy: this.regionalPromptStrategy,
@@ -4905,7 +4886,7 @@ class GenerationStore {
       manualSaveMode: this.manualSaveMode,
       advancedMode: this.advancedMode,
       resolutionLocked: this.resolutionLocked,
-      rememberModelParams: this.rememberModelParams,
+      rememberModelParamsOptIn: this.rememberModelParams,
       autoSaveDirs: this.autoSaveDirs,
       regionalPrompts: this.regionalPrompts,
       regionalPromptStrategy: this.regionalPromptStrategy,
