@@ -21,6 +21,7 @@ import {
   markCanvasManagedPrompt,
   unmarkCanvasManagedPrompt,
 } from "./inpaintResultBridge.js";
+import { MAX_CONTROLNET_SLOTS } from "./controlnetSlots.js";
 import { regionalChainStepSeed } from "./regionalChainSeed.js";
 import { suppressRegionalChainGallerySave } from "./regionalChainGallery.js";
 import {
@@ -175,6 +176,7 @@ export async function runCanvasInpaintChain(opts: {
     }
 
     let stepControlnet: ControlNetPayload | null = baseParams.controlnet ?? null;
+    let stepControlnets: ControlNetPayload[] | undefined = baseParams.controlnets;
     if (controlnetLayer && cnUpload) {
       stepControlnet = {
         enabled: true,
@@ -186,6 +188,10 @@ export async function runCanvasInpaintChain(opts: {
         start_percent: controlnetLayer.startPercent,
         end_percent: controlnetLayer.endPercent,
       };
+      stepControlnets = [
+        stepControlnet,
+        ...(baseParams.controlnets ?? []).filter((c) => c.enabled),
+      ].slice(0, MAX_CONTROLNET_SLOTS);
     }
 
     // For Neo-Forge cropped passes, disable ComfyUI/Rust upscale & NovelAI focused_inpainting
@@ -207,6 +213,7 @@ export async function runCanvasInpaintChain(opts: {
       denoise: step.denoise,
       seed: i === 0 ? baseParams.seed : regionalChainStepSeed(resolvedBaseSeed, i - 1),
       controlnet: stepControlnet,
+      ...(stepControlnets !== undefined ? { controlnets: stepControlnets } : {}),
       style_transfer_enabled: false,
       facefix_enabled: canRunFinalPostProcess && baseParams.facefix_enabled,
       detail_segments: canRunFinalPostProcess ? baseParams.detail_segments : [],

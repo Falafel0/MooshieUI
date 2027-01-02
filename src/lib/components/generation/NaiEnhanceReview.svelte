@@ -13,6 +13,7 @@
   import { gallery } from "../../stores/gallery.svelte.js";
   import { generation } from "../../stores/generation.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
+  import { novelai } from "../../stores/novelai.svelte.js";
   import { savedCharacters, type SavedCharacter } from "../../stores/savedCharacters.svelte.js";
   import {
     describeActiveNovelAiDirectorReferences,
@@ -20,6 +21,8 @@
     formatActivePreciseRefTargets,
   } from "../../utils/characterPreciseRefLogic.js";
   import { redoLast } from "../../utils/enhanceChatRunner.js";
+  import { estimateStitchPrAnlas } from "../../utils/enhanceStitchPrLogic.js";
+  import InfoTip from "../ui/InfoTip.svelte";
   import {
     findOutfitOverlaps,
     hasOppositeOutfitUc,
@@ -83,6 +86,29 @@
           ),
       );
   });
+  const cardNameById = $derived(new Map(savedCharacters.characters.map((c) => [c.id, c.name])));
+  const stitchPlan = $derived(
+    generation.isNovelAi && generation.supportsNovelAiPreciseReference
+      ? enhanceChat.pendingStitchPlan()
+      : null,
+  );
+  const stitchSlots = $derived(stitchPlan?.slots ?? []);
+  const stitchSkippedCanon = $derived(Boolean(pending?.stitchPr && stitchPlan?.allDirectCanon));
+  const stitchActive = $derived(
+    Boolean(pending?.stitchPr && !stitchPlan?.allDirectCanon && stitchSlots.length >= 2),
+  );
+  const stitchEstAnlas = $derived(
+    stitchActive
+      ? estimateStitchPrAnlas({
+          guideRefCounts: stitchSlots.map((s) => (s.guideEnabled ? s.guideRefCount : 0)),
+          reusedSlots: stitchSlots.map((s) => s.reusesImage),
+          skipAll: Boolean(stitchPlan?.cachedHit || stitchPlan?.allDirectCanon),
+          steps: generation.steps,
+          isOpus: novelai.isOpus,
+          opusExhausted: Boolean(naiV5Variant(generation.checkpoint)) && novelai.opusAllowanceEmpty,
+        })
+      : 0,
+  );
 
   /** Where else an overlapping tag is written, for its chip's tooltip. */
   function overlapPlaces(o: OutfitOverlap, except: number | null): string {
@@ -278,7 +304,92 @@
         </div>
       {/if}
 
-      {#if generation.isNovelAi && generation.supportsNovelAiPreciseReference && pendingRefCards.length > 0}
+      {#if generation.isNovelAi && generation.supportsNovelAiPreciseReference && stitchSlots.length >= 2}
+        <div
+          class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border p-2 text-[11px] {stitchActive
+            ? 'border-indigo-500/40 bg-indigo-500/10 text-indigo-100'
+            : 'border-neutral-800 bg-neutral-900/50 text-neutral-300'}"
+        >
+          <span class="inline-flex items-center gap-1">
+            <label class="inline-flex cursor-pointer items-center gap-1.5 font-medium {stitchActive ? 'text-indigo-200' : 'text-neutral-300'}">
+              <input
+                type="checkbox"
+                class="accent-indigo-500"
+                checked={Boolean(pending.stitchPr)}
+                onchange={() => enhanceChat.togglePendingStitchPr()}
+              />
+              {locale.t("prompt_assistant.nai_stitch_pr")}
+            </label>
+            <InfoTip text={locale.t("prompt_assistant.nai_stitch_pr_tip")} />
+          </span>
+          {#if stitchSkippedCanon}
+            <span class="inline-flex items-center gap-1 text-[11px] text-neutral-400">
+              <span>{locale.t("prompt_assistant.nai_stitch_pr_canon_skipped")}</span>
+              <InfoTip text={locale.t("prompt_assistant.nai_stitch_pr_canon_skipped_tip")} />
+            </span>
+          {:else if stitchActive}
+            <div class="flex flex-wrap items-center gap-1">
+              {#each stitchSlots as slot, idx (`${slot.boxIndex}:${slot.characterId ?? idx}`)}
+                {#if idx > 0}
+                  <span class="text-neutral-500" aria-hidden="true">→</span>
+                {/if}
+                {#if slot.reusesImage && slot.stitchSource}
+                  <span class="inline-flex items-center gap-1 px-1 py-0.5 text-neutral-200">
+                    <span class="tabular-nums text-neutral-500">{idx + 1}.</span>
+                    <img src={slot.stitchSource.thumbnail} alt="" class="h-4 w-4 rounded-sm object-cover" />
+                    <span>{slot.label}</span>
+                    <span class="text-[10px] text-emerald-300/80">
+                      ({locale.t(
+                        slot.stitchSource.kind === "saved_stitch"
+                          ? "prompt_assistant.nai_stitch_pr_saved_ref"
+                          : "prompt_assistant.nai_stitch_pr_frontal_ref",
+                      )})
+                    </span>
+                  </span>
+                {:else if slot.isDirectCanon}
+                  <span class="inline-flex items-center gap-1 px-1 py-0.5 text-neutral-300">
+                    <span class="tabular-nums text-neutral-500">{idx + 1}.</span>
+                    <span>{slot.label}</span>
+                    <span class="text-[10px] text-neutral-500">({locale.t("prompt_assistant.nai_stitch_pr_canon")})</span>
+                  </span>
+                {:else if slot.hasCardPr && slot.card}
+                  {@const guideCard = slot.card}
+                  <label
+                    class="inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 transition-colors {slot.guideEnabled
+                      ? 'border-indigo-400/70 bg-indigo-500/25 text-white'
+                      : 'border-neutral-700 bg-neutral-900/60 text-neutral-400'}"
+                  >
+                    <input
+                      type="checkbox"
+                      class="accent-indigo-500"
+                      checked={slot.guideEnabled}
+                      onchange={() => enhanceChat.togglePendingStitchGuide(guideCard.id)}
+                    />
+                    <span class="tabular-nums opacity-75">{idx + 1}.</span>
+                    {#if guideCard.thumbnail}
+                      <img src={guideCard.thumbnail} alt="" class="h-4 w-4 rounded-sm object-cover" />
+                    {/if}
+                    <span>{slot.label}</span>
+                  </label>
+                {:else}
+                  <span class="inline-flex items-center gap-1 px-1 py-0.5 text-neutral-300">
+                    <span class="tabular-nums text-neutral-500">{idx + 1}.</span>
+                    <span>{slot.label}</span>
+                    <span class="text-[10px] text-neutral-500">({locale.t("prompt_assistant.nai_stitch_pr_prompt_only")})</span>
+                  </span>
+                {/if}
+              {/each}
+            </div>
+            <span class="ml-auto text-[10px] tabular-nums {stitchPlan?.cachedHit ? 'text-emerald-300/90' : 'text-neutral-400'}">
+              {stitchPlan?.cachedHit
+                ? locale.t("prompt_assistant.nai_stitch_pr_cached")
+                : locale.t("prompt_assistant.nai_stitch_pr_est", { anlas: String(stitchEstAnlas) })}
+            </span>
+          {/if}
+        </div>
+      {/if}
+
+      {#if generation.isNovelAi && generation.supportsNovelAiPreciseReference && pendingRefCards.length > 0 && !stitchActive}
         <div class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 p-2 text-[11px] text-indigo-100">
           <span class="font-medium text-indigo-200">
             {locale.t("characters.references.enhance_attach_label")}
@@ -431,12 +542,14 @@
           "",
         )}
         {#each pending.characters as char, i (i)}
+          {@const baseLabel = locale.t("prompt_assistant.nai_field_character", {
+            // A removal row is named after the box it deletes, not its place
+            // in this list, so the number matches the panel underneath.
+            index: String((char.targetIndex ?? i) + 1),
+          })}
+          {@const boundName = !char.removes && char.sourceCharacterId ? (cardNameById.get(char.sourceCharacterId) ?? "") : ""}
           {@render row(
-            locale.t("prompt_assistant.nai_field_character", {
-              // A removal row is named after the box it deletes, not its place
-              // in this list, so the number matches the panel underneath.
-              index: String((char.targetIndex ?? i) + 1),
-            }),
+            boundName ? `${baseLabel} · ${boundName}` : baseLabel,
             char.before,
             char.after,
             char.selected,

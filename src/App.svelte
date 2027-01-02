@@ -1,6 +1,9 @@
 <script lang="ts">
   import { portal } from "./lib/utils/portal.js";
   import Spinner from "./lib/components/ui/Spinner.svelte";
+  import BgRemovalBanner from "./lib/components/ui/BgRemovalBanner.svelte";
+  import DepthMapBanner from "./lib/components/ui/DepthMapBanner.svelte";
+  import WorkspaceRecoveryBanner from "./lib/components/ui/WorkspaceRecoveryBanner.svelte";
   import { onMount, onDestroy, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import {
@@ -36,6 +39,8 @@
   import { idle } from "./lib/stores/idle.svelte.js";
   import { gallery, isVideoImage, GALLERY_MAX_RATING } from "./lib/stores/gallery.svelte.js";
   import { semantic } from "./lib/stores/semantic.svelte.js";
+  import { bgRemoval } from "./lib/stores/bgRemoval.svelte.js";
+  import { depthMap } from "./lib/stores/depthMap.svelte.js";
   import { directorTools, directorToolsAvailable } from "./lib/stores/directorTools.svelte.js";
   import {
     naiImageEnhance,
@@ -65,12 +70,20 @@
   } from "./lib/utils/galleryActions.js";
   import { isCanvasManagedPrompt } from "./lib/utils/inpaintResultBridge.js";
   import { fileToNovelAiBase64 } from "./lib/utils/novelaiImage.js";
-  import { NAI_REF_STYLE, NOVELAI_MAX_DIRECTOR_REFERENCES } from "./lib/utils/novelaiModels.js";
+  import {
+    NAI_REF_STYLE,
+    NOVELAI_MAX_DIRECTOR_REFERENCES,
+    isNovelAiModel,
+  } from "./lib/utils/novelaiModels.js";
   import { H3_MAX_REF_IMAGES } from "./lib/utils/videoParams.js";
-  import { UPSCALE_ACTION } from "./lib/utils/novelaiEnhance.js";
+  import {
+    NOVELAI_ENHANCE_UPSCALE_METHOD,
+    UPSCALE_ACTION,
+    resolveEnhanceDenoise,
+  } from "./lib/utils/novelaiEnhance.js";
   import { prepareOutputImageForEditMode } from "./lib/utils/editImagePreparation.js";
   import { shouldSuppressRegionalChainGallerySave, clearRegionalChainGallerySuppress } from "./lib/utils/regionalChainGallery.js";
-  import { generation } from "./lib/stores/generation.svelte.js";
+  import { createDefaultNovelAiSettings, generation } from "./lib/stores/generation.svelte.js";
   import { wildcards } from "./lib/stores/wildcards.svelte.js";
   import { generationTabs } from "./lib/stores/generationTabs.svelte.js";
   import { enhanceChat } from "./lib/stores/enhanceChat.svelte.js";
@@ -125,6 +138,8 @@
   import PhotopeaEditor from "./lib/components/PhotopeaEditor.svelte";
   import ImageEditor from "./lib/components/editor/ImageEditor.svelte";
   import { imageEditor } from "./lib/stores/imageEditor.svelte.js";
+  import { errorModal } from "./lib/stores/errorModal.svelte.js";
+  import CommandPaletteModal from "./lib/components/ui/CommandPaletteModal.svelte";
   import GlobalErrorModal from "./lib/components/errors/GlobalErrorModal.svelte";
   import EnhanceChatModal from "./lib/components/generation/EnhanceChatModal.svelte";
   import PromptAssistantSetupModal from "./lib/components/generation/PromptAssistantSetupModal.svelte";
@@ -150,13 +165,18 @@
     saveModelSidecarThumbnail,
     installCustomNode,
     loadGalleryImageDisplay,
+    concatGalleryVideos,
   } from "./lib/utils/api.js";
   import {
     ARTIST_PREVIEW_RECIPE,
+    NOVELAI_ARTIST_PREVIEW_RECIPE,
     artistPreviewPrompt,
     missingRecipeModels,
+    novelAiArtistPreviewPrompt,
+    resolveArtistPreviewBackend,
   } from "./lib/artist-gallery/previewRecipe.js";
   import type {
+    ArtistPreviewBackend,
     ArtistPreviewStatus,
     ArtistPreviewVariant,
   } from "./lib/artist-gallery/previewRecipe.js";
@@ -229,6 +249,10 @@
     transparency: "transparency",
     batch: "batch",
     missing_model: "missing_model",
+    run_failed: "run_failed",
+  };
+  const NAI_ENHANCE_PASS_BODIES: Record<string, string> = {
+    insufficient_anlas: "insufficient_anlas",
     run_failed: "run_failed",
   };
   const NAI_OUTPAINT_UPSCALE_BODIES: Record<string, string> = {
@@ -617,8 +641,99 @@
     currentPage = "settings";
   }
 
+  function closeAllOverlaysForPalette() {
+    if (gallery.lightboxOpen) gallery.closeLightbox();
+    if (gallery.compareOpen) gallery.closeCompare();
+    shortcuts.closeCheatSheet();
+    terminalLog.close();
+    semantic.closeImageMap();
+    promptAssistant.closeSetupModal();
+    artistInsert.dismiss();
+    characterInsert.dismiss();
+    modelCategories.closeModal();
+    styleEditors.closeStyle();
+    styleEditors.closePreset();
+    imageEditor.close();
+    enhanceChat.close();
+    directorTools.dismiss();
+    naiImageEnhance.dismiss();
+    styleCreator.closeViewer();
+    errorModal.close();
+    if (whatsNew.open) whatsNew.dismiss(appVersion);
+    externalComfyOpen = false;
+    photopeaOpen = false;
+    showInterrogateQuickModal = false;
+    if (showInterrogateModal) {
+      showInterrogateModal = false;
+      interrogateResult = null;
+      interrogateSourceImage = null;
+      setInterrogatePreview(null);
+      interrogateError = null;
+    }
+    showBugReport = false;
+    dirPickerImage = null;
+    closeExtensionPicker();
+  }
+
+  function openCommandPalette() {
+    closeAllOverlaysForPalette();
+    shortcuts.openCommandPalette();
+  }
+
+  async function toggleThemeFromPalette() {
+    try {
+      const cfg = await getConfig();
+      const nextTheme = cfg.theme === "light" ? "dark" : "light";
+      const updated = { ...cfg, theme: nextTheme };
+      applyTheme(updated);
+      await updateConfig(updated);
+    } catch (e) {
+      console.warn("Failed to toggle theme:", e);
+    }
+  }
+
+  function handlePaletteNavigate(page: string, workspace?: "image" | "video") {
+    if (page === "generate" && workspace) {
+      openGenerationWorkspace(workspace);
+      return;
+    }
+    currentPage = page as PrimaryPage;
+  }
+
+  $effect(() => {
+    return generation.onModelMemoryRestored(({ modelName, prunedLoras }) => {
+      const shortName = modelName.split(/[\\/]/).pop() || modelName;
+      const msg =
+        prunedLoras.length > 0
+          ? locale.t("generation.model.memory_restored_pruned", {
+              model: shortName,
+              count: String(prunedLoras.length),
+            })
+          : locale.t("generation.model.memory_restored", { model: shortName });
+      gallery.showToast(msg, "info", {
+        durationMs: 6000,
+        actionLabel: locale.t("generation.model.memory_reset"),
+        onAction: () => generation.resetCurrentModelMemory(),
+      });
+    });
+  });
+
   function handleGlobalShortcutKeydown(e: KeyboardEvent) {
     if (e.defaultPrevented) return;
+    if (
+      setupComplete === true &&
+      !authRequired &&
+      !mustChangePassword &&
+      shortcuts.matches("global.command_palette", e)
+    ) {
+      e.preventDefault();
+      if (shortcuts.commandPaletteOpen) {
+        shortcuts.closeCommandPalette();
+      } else {
+        openCommandPalette();
+      }
+      return;
+    }
     if (document.querySelector("[data-modal-open]")) return;
     if (isTypingTarget(e.target)) return;
     if (shortcuts.matches("global.cheat_sheet", e)) {
@@ -700,6 +815,7 @@
   type NaiPostProcessInfo = {
     local_refined?: boolean;
     face_detailed?: boolean;
+    nai_enhanced?: boolean;
     upscale_enabled?: boolean;
     upscale_method?: string;
     upscale_model?: string | null;
@@ -1211,8 +1327,6 @@
   let photopeaOpen = $state(false);
   let photopeaImage = $state<OutputImage | null>(null);
 
-  /** `slug::pN` -> object URL for a locally generated preview. */
-  let artistPreviewSrcs = $state<Record<string, string>>({});
   /** Non-reactive guard so the effect below does not re-trigger on its own writes. */
   const artistPreviewRequested = new Set<string>();
 
@@ -1230,10 +1344,7 @@
         void loadGalleryImageDisplay(filename)
           .then((bytes) => {
             const blob = new Blob([new Uint8Array(bytes)], { type: "image/webp" });
-            artistPreviewSrcs = {
-              ...artistPreviewSrcs,
-              [`${slug}::p${variant}`]: URL.createObjectURL(blob),
-            };
+            artistLocalPreviews.setSrc(slug, variant, URL.createObjectURL(blob));
           })
           .catch(() => {
             // The file is gone (deleted from the gallery). Drop the mapping so
@@ -1244,16 +1355,42 @@
     }
   });
 
+  function resolveCurrentArtistPreviewBackend(): ArtistPreviewBackend {
+    return resolveArtistPreviewBackend({
+      selectedNovelAiModel: generation.novelAiModel,
+      hasNovelAiKey: novelai.apiKeyConfigured,
+      missingAnimaModels: missingRecipeModels(models),
+      novelAiEffort: generation.novelaiSettings.effort,
+      isOpus: novelai.isOpus,
+      opusAllowanceEmpty: novelai.opusAllowanceEmpty,
+    });
+  }
+
   function artistPreviewStatus(
     slug: string,
     variant: ArtistPreviewVariant,
   ): ArtistPreviewStatus {
     if (artistLocalPreviews.isRunning(slug, variant)) return { state: "running" };
-    const src = artistPreviewSrcs[`${slug}::p${variant}`];
+    const src = artistLocalPreviews.srcOf(slug, variant);
     if (src) return { state: "ready", src };
-    const missing = missingRecipeModels(models);
-    if (missing.length > 0) return { state: "unavailable", missing };
-    return { state: "idle" };
+    const backend = resolveCurrentArtistPreviewBackend();
+    if (backend.kind === "unavailable") {
+      return {
+        state: "unavailable",
+        missing: backend.missing,
+        needsNovelAiKey: backend.needsNovelAiKey,
+      };
+    }
+    if (backend.kind === "novelai") {
+      return {
+        state: "idle",
+        backend: "novelai",
+        modelLabel: backend.model.label,
+        estimatedAnlas: backend.estimatedAnlas,
+        freeOnOpus: backend.freeOnOpus,
+      };
+    }
+    return { state: "idle", backend: "anima" };
   }
 
   async function editInPhotopea(image: OutputImage) {
@@ -1367,24 +1504,191 @@
     }
   }
 
-  function buildArtistPreviewParams(tag: string, variant: ArtistPreviewVariant): GenerationParams {
-    const r = ARTIST_PREVIEW_RECIPE;
+  function buildArtistPreviewParams(
+    tag: string,
+    variant: ArtistPreviewVariant,
+    backend: Extract<ArtistPreviewBackend, { kind: "anima" | "novelai" }>,
+  ): GenerationParams {
     // Start from the user's current settings so backend-only fields (output
     // format, bit depth, ...) stay valid, then pin every field that can change
-    // the image.
+    // the image. Fall back cleanly if the local model picker is incomplete.
     //
     // TRADE-OFF: a generation field added in future inherits the user's
     // current value unless it is added below. If a new field can change the
     // image, pin it here.
-    return {
-      ...generation.toParams(),
+    let base: GenerationParams;
+    try {
+      base = generation.toParams({
+        outsidePausedRun: true,
+        skipActiveStyles: true,
+        includeConditioningRegions: false,
+        prompts: { positive: "", negative: "" },
+      });
+    } catch {
+      base = {
+        mode: "txt2img",
+        positive_prompt: "",
+        negative_prompt: "",
+        positive_segments: [],
+        negative_segments: [],
+        detail_segments: [],
+        checkpoint: "",
+        vae: null,
+        loras: [],
+        sampler_name: "euler",
+        scheduler: "normal",
+        steps: 20,
+        cfg: 7,
+        seed: "-1",
+        width: 832,
+        height: 1216,
+        batch_size: 1,
+        denoise: 1,
+        differential_diffusion: false,
+        input_image: null,
+        mask_image: null,
+        grow_mask_by: null,
+        upscale_enabled: false,
+        upscale_method: "model",
+        upscale_model: null,
+        upscale_scale: 1,
+        upscale_model_downscale_ratio: 1,
+        upscale_denoise: 0,
+        upscale_steps: 1,
+        upscale_tile_size: 512,
+        upscale_tiling: false,
+        upscale_soft_guidance: false,
+        upscale_soft_guidance_multiplier: 0,
+        upscale_positive_prompt: null,
+        upscale_negative_prompt: null,
+        smart_guidance: false,
+        use_split_model: false,
+        diffusion_model: null,
+        clip_model: null,
+        clip_type: null,
+        model_source_category: null,
+        facefix_enabled: false,
+        facefix_detector: null,
+        facefix_denoise: 0,
+        facefix_steps: 1,
+        facefix_guide_size: 512,
+        facefix_max_faces: 0,
+        facefix_auto_prompt: false,
+        controlnet: null,
+        model_architecture: "",
+        output_bit_depth: generation.outputBitDepth,
+        output_format: generation.outputFormat,
+      };
+    }
+
+    const commonClean: GenerationParams = {
+      ...base,
       mode: "txt2img",
-      positive_prompt: artistPreviewPrompt(tag, variant),
-      negative_prompt: r.negativePrompt,
       positive_segments: [],
       negative_segments: [],
       detail_segments: [],
       positive_regions: undefined,
+      batch_size: 1,
+      loras: [],
+      controlnet: null,
+      controlnets: [],
+      upscale_enabled: false,
+      upscale_method: "model",
+      save_pre_upscale_image: false,
+      facefix_enabled: false,
+      smart_guidance: false,
+      differential_diffusion: false,
+      refine_only: false,
+      input_image: null,
+      mask_image: null,
+      grow_mask_by: null,
+      style_transfer_enabled: false,
+      style_reference_image: null,
+      style_ref_enabled: false,
+      style_ref_image: null,
+      style_ref_image_2: null,
+      guide_image_enabled: false,
+      guide_image: null,
+      anima_teacache_enabled: false,
+      edit_reference_images: [],
+      architecture_files: {},
+      moody_moss_hd: false,
+      transparent_background: false,
+      self_correction: false,
+      moody_moss: undefined,
+      vpred_rescale_cfg: false,
+      nag_enabled: false,
+      apg_enabled: false,
+      sparse_attention: "",
+      easycache_enabled: false,
+      torch_compile_enabled: false,
+      seamless_tiling: "off",
+      flux_guidance: undefined,
+      pause_at_step: null,
+      resume_stages: [],
+    };
+
+    if (backend.kind === "novelai") {
+      const nr = NOVELAI_ARTIST_PREVIEW_RECIPE;
+      const baseNai = createDefaultNovelAiSettings();
+      return {
+        ...commonClean,
+        positive_prompt: novelAiArtistPreviewPrompt(tag, variant),
+        negative_prompt: nr.negativePrompt,
+        use_split_model: false,
+        diffusion_model: null,
+        clip_model: null,
+        clip_type: null,
+        vae: "",
+        checkpoint: backend.model.id,
+        model_source_category: null,
+        model_architecture: "",
+        is_sdxl_like: false,
+        is_vpred_model: false,
+        sampler_name: nr.sampler,
+        scheduler: nr.noiseSchedule,
+        steps: backend.steps,
+        cfg: nr.cfg,
+        denoise: 1.0,
+        seed: nr.seed,
+        width: nr.width,
+        height: nr.height,
+        target_worker: null,
+        novelai: {
+          ...baseNai,
+          model: backend.model.id,
+          action: "generate",
+          effort: backend.effort,
+          sampler: nr.sampler,
+          noise_schedule: nr.noiseSchedule,
+          cfg_rescale: nr.cfgRescale,
+          uncond_scale: 1.0,
+          dynamic_thresholding: false,
+          variety_plus: false,
+          transparent_background: false,
+          quality_toggle: nr.qualityToggle,
+          quality_preset: nr.qualityPreset,
+          uc_preset: nr.ucPreset,
+          legacy_uc: false,
+          characters: [],
+          use_coords: false,
+          vibes: [],
+          director_references: [],
+          local_post_process: false,
+          outpaint_upscale_2x: false,
+          local_positive_prompt: null,
+          local_negative_prompt: null,
+          face_detail: { ...baseNai.face_detail, enabled: false },
+          multi_char_pr: { ...baseNai.multi_char_pr, enabled: false },
+        },
+      };
+    }
+
+    const r = ARTIST_PREVIEW_RECIPE;
+    return {
+      ...commonClean,
+      positive_prompt: artistPreviewPrompt(tag, variant),
+      negative_prompt: r.negativePrompt,
       use_split_model: true,
       diffusion_model: r.unet,
       clip_model: r.textEncoder,
@@ -1403,21 +1707,7 @@
       seed: r.seed,
       width: r.width,
       height: r.height,
-      batch_size: 1,
-      loras: [],
-      controlnet: null,
-      upscale_enabled: false,
-      save_pre_upscale_image: false,
-      facefix_enabled: false,
-      smart_guidance: false,
-      differential_diffusion: false,
-      refine_only: false,
-      input_image: null,
-      mask_image: null,
-      grow_mask_by: null,
-      style_transfer_enabled: false,
-      style_reference_image: null,
-      edit_reference_images: [],
+      novelai: null,
     };
   }
 
@@ -1427,18 +1717,31 @@
     variant: ArtistPreviewVariant,
   ) {
     if (artistLocalPreviews.isRunning(slug, variant)) return;
-    const missing = missingRecipeModels(models);
-    if (missing.length > 0) {
+    const backend = resolveCurrentArtistPreviewBackend();
+    if (backend.kind === "unavailable") {
       gallery.showToast(
-        locale.t("artist_gallery.generate_preview_missing", { models: missing.join(", ") }),
+        locale.t(
+          backend.needsNovelAiKey
+            ? "artist_gallery.generate_preview_missing_key"
+            : "artist_gallery.generate_preview_missing",
+          { models: backend.missing.join(", ") },
+        ),
         "error",
       );
       return;
     }
     try {
-      const promptId = await submitGeneration(buildArtistPreviewParams(tag, variant));
+      const promptId = await submitGeneration(buildArtistPreviewParams(tag, variant, backend));
       artistLocalPreviews.attach(promptId, slug, variant);
-      gallery.showToast(locale.t("artist_gallery.preview_queued", { tag }), "info");
+      gallery.showToast(
+        backend.kind === "novelai"
+          ? locale.t("artist_gallery.preview_queued_novelai", {
+              tag,
+              model: backend.model.label,
+            })
+          : locale.t("artist_gallery.preview_queued", { tag }),
+        "info",
+      );
     } catch (err) {
       artistLocalPreviews.fail(slug, variant);
       // Same classification GenerateButton uses: turn a raw submission failure
@@ -1696,7 +1999,13 @@
           ]
         : []),
       ...(!isVideoImage(image)
-        ? [{ label: locale.t("gallery.edit"), action: () => imageEditor.open(image, image.url ?? null) }]
+        ? [
+            { label: locale.t("gallery.edit"), action: () => imageEditor.open(image, image.url ?? null) },
+            { label: locale.t("gallery.remove_bg"), action: () => void bgRemoval.runForGalleryImage(image, { openInLightbox: true }) },
+            ...(connection.connected
+              ? [{ label: locale.t("gallery.extract_depth"), action: () => void depthMap.runForGalleryImage(image, { openInLightbox: true }) }]
+              : []),
+          ]
         : []),
       ...(!image.is_upscaled ? [{ label: locale.t("gallery.upscale"), action: () => upscaleImage(image) }] : []),
       ...(directorToolsAvailable() && !isVideoImage(image)
@@ -2256,24 +2565,40 @@
     }
 
     if (params.upscale_enabled) {
-      if (params.upscale_method === "seedvr2") {
-        metadata.upscale_model = "SeedVR2";
-      } else if (params.upscale_denoise <= 0.001) {
-        metadata.upscale_model = params.upscale_model
-          ? `${params.upscale_model} (Pure Pixel)`
-          : "Pure Pixel";
+      if (params.upscale_method === NOVELAI_ENHANCE_UPSCALE_METHOD && params.novelai?.enhance) {
+        const enh = params.novelai.enhance;
+        const d = resolveEnhanceDenoise(enh);
+        metadata.upscale_model = "NovelAI Enhance";
+        metadata.upscale_scale = enh.scale;
+        metadata.upscale_denoise = String(d.strength);
+        metadata.mooshie_novelai_enhance_noise = String(d.noise);
+        if (enh.use_advanced) {
+          metadata.mooshie_novelai_enhance_advanced = "true";
+        } else {
+          metadata.mooshie_novelai_enhance_magnitude = String(enh.magnitude);
+        }
       } else {
-        metadata.upscale_model = params.upscale_model ?? "";
-      }
-      metadata.upscale_scale = String(params.upscale_scale);
-      metadata.upscale_denoise = String(params.upscale_denoise);
-      metadata.mooshie_upscale_steps = String(params.upscale_steps);
-      if (params.upscale_tiling) {
-        metadata.mooshie_upscale_tiling = "true";
-        metadata.mooshie_upscale_tile_size = String(params.upscale_tile_size);
-      }
-      if (params.upscale_soft_guidance) {
-        metadata.mooshie_soft_guidance = String(params.upscale_soft_guidance_multiplier);
+        if (params.upscale_method === "seedvr2") {
+          metadata.upscale_model = "SeedVR2";
+        } else if (params.upscale_method === "kandinsky_sr") {
+          metadata.upscale_model = "Kandinsky ImageSR 2.0";
+        } else if (params.upscale_denoise <= 0.001) {
+          metadata.upscale_model = params.upscale_model
+            ? `${params.upscale_model} (Pure Pixel)`
+            : "Pure Pixel";
+        } else {
+          metadata.upscale_model = params.upscale_model ?? "";
+        }
+        metadata.upscale_scale = String(params.upscale_scale);
+        metadata.upscale_denoise = String(params.upscale_denoise);
+        metadata.mooshie_upscale_steps = String(params.upscale_steps);
+        if (params.upscale_tiling) {
+          metadata.mooshie_upscale_tiling = "true";
+          metadata.mooshie_upscale_tile_size = String(params.upscale_tile_size);
+        }
+        if (params.upscale_soft_guidance) {
+          metadata.mooshie_soft_guidance = String(params.upscale_soft_guidance_multiplier);
+        }
       }
     }
 
@@ -2294,14 +2619,28 @@
       metadata.mooshie_differential_diffusion = "true";
     }
 
-    if (params.controlnet?.enabled) {
-      if (params.controlnet.preset) {
-        metadata.mooshie_controlnet_preset = params.controlnet.preset;
+    const cns =
+      params.controlnets && params.controlnets.length > 0
+        ? params.controlnets.filter((c) => c.enabled)
+        : params.controlnet?.enabled
+          ? [params.controlnet]
+          : [];
+    if (cns.length > 0) {
+      const primary = cns[0];
+      if (primary.preset) {
+        metadata.mooshie_controlnet_preset = primary.preset;
       }
-      if (params.controlnet.controlnet_model) {
-        metadata.mooshie_controlnet_model = params.controlnet.controlnet_model;
+      const modelsList = cns
+        .map((c) => c.controlnet_model)
+        .filter((m): m is string => Boolean(m));
+      if (modelsList.length > 0) {
+        metadata.mooshie_controlnet_model =
+          modelsList.length === 1 ? modelsList[0] : modelsList.join(", ");
       }
-      metadata.mooshie_controlnet_strength = String(params.controlnet.strength);
+      metadata.mooshie_controlnet_strength =
+        cns.length === 1
+          ? String(primary.strength)
+          : cns.map((c) => String(c.strength)).join(", ");
     }
 
     // Prompt scheduling — store as a separate metadata field, not inline in prompts
@@ -2492,10 +2831,13 @@
         generation.controlnetPreset = metadata.mooshie_controlnet_preset;
       }
       if (metadata.mooshie_controlnet_model !== undefined) {
-        generation.controlnetModel = metadata.mooshie_controlnet_model;
+        generation.controlnetModel = metadata.mooshie_controlnet_model.split(",")[0]?.trim() || null;
       }
       if (metadata.mooshie_controlnet_strength !== undefined) {
-        generation.controlnetStrength = Number(metadata.mooshie_controlnet_strength) || generation.controlnetStrength;
+        const firstStrength = Number(metadata.mooshie_controlnet_strength.split(",")[0]?.trim());
+        generation.controlnetStrength = Number.isFinite(firstStrength) && firstStrength > 0
+          ? firstStrength
+          : generation.controlnetStrength;
       }
 
       if (mode === "remix") {
@@ -2761,6 +3103,9 @@
     // Must run before the style-thumbnail block below, which returns early.
     const previewTarget = artistLocalPreviews.resolve(promptId);
     if (previewTarget) {
+      if (isNovelAiModel(params?.checkpoint)) {
+        void novelai.refreshSubscription();
+      }
       const firstImage = newImages[0];
       if (!firstImage) {
         artistLocalPreviews.fail(previewTarget.slug, previewTarget.variant);
@@ -3164,6 +3509,9 @@
     const authOk = await checkAuth();
     if (!authOk) return;
 
+    void imageEditor.refreshRecoverableDraft();
+    void canvas.refreshRecoverableDraft();
+
     // "Rerun setup" from Settings sets a one-shot flag and reloads. check_setup
     // would otherwise auto-recover the completion marker and skip the wizard, so
     // honor the flag here and force it. Running in a fresh session also avoids
@@ -3488,6 +3836,15 @@
           title: locale.t(`notifications.nai_local_pass.${status}_title`),
           body: locale.t(`notifications.nai_local_pass.${body}`),
           kind: status === "skipped" ? "info" : "warning",
+        });
+      }),
+      ipcListen("novelai:enhance_pass", (event: any) => {
+        const data = event.payload;
+        const body = NAI_ENHANCE_PASS_BODIES[data?.reason] ?? "run_failed";
+        notifications.addLocalNotification({
+          title: locale.t("notifications.nai_enhance_pass.failed_title"),
+          body: locale.t(`notifications.nai_enhance_pass.${body}`),
+          kind: "warning",
         });
       }),
       ipcListen("novelai:post_process_info", (event: any) => {
@@ -3893,6 +4250,28 @@
         progress.lastOutputVideo = await gallery.loadFullImage(videoFilename);
         progress.lastOutputVideoFps = videoFps ?? null;
         progress.lastOutputVideoFilename = videoFilename;
+        const extendPrev =
+          typeof data.prompt_id === "string"
+            ? generation.consumeExtendSource(data.prompt_id)
+            : null;
+        if (extendPrev) {
+          gallery.showToast(locale.t("gallery.toast.extend_ready"), "success", {
+            durationMs: 15000,
+            actionLabel: locale.t("gallery.toast.merge_previous_clip"),
+            onAction: () => {
+              void concatGalleryVideos([extendPrev, videoFilename])
+                .then((merged) => {
+                  gallery.showToast(
+                    locale.t("gallery.toast.merged_clips", { filename: merged.filename }),
+                    "success",
+                  );
+                })
+                .catch((err) => {
+                  gallery.showToast(String(err), "error");
+                });
+            },
+          });
+        }
         void maybeOsNotify(
           locale.t("notifications.os.video_done.title"),
           locale.t("notifications.os.video_done.body"),
@@ -4936,7 +5315,10 @@
     {:else if currentPage === "model3d" && model3d.enabled}
       <Model3DPage {userRole} />
     {:else if currentPage === "scene"}
-      <ScenePage onOpenSettings={() => (currentPage = "settings")} />
+      <ScenePage
+        onOpenSettings={() => (currentPage = "settings")}
+        onSwitchToGenerate={() => openGenerationWorkspace("video")}
+      />
     {:else if currentPage === "comic"}
       <ComicPage />
     {:else if currentPage === "gallery"}
@@ -5050,6 +5432,14 @@
   }}
 />
 <ImageEditor onSwitchToGenerate={() => (currentPage = "generate")} />
+<BgRemovalBanner />
+<DepthMapBanner {userRole} />
+<WorkspaceRecoveryBanner
+  onRestoreCanvas={() => {
+    currentPage = "generate";
+    canvas.requestRecoveryRestore();
+  }}
+/>
 <PhotopeaEditor
   open={photopeaOpen}
   image={photopeaImage}
@@ -5446,6 +5836,36 @@
         >
           <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
         </button>
+        {#if gallery.selectedImage && !isVideoImage(gallery.selectedImage)}
+          <button
+            title={locale.t("gallery.remove_bg")}
+            aria-label={locale.t("gallery.remove_bg")}
+            disabled={bgRemoval.busy}
+            class="flex items-center justify-center w-8 h-8 rounded-lg bg-neutral-800/80 hover:bg-neutral-700 text-neutral-300 hover:text-neutral-100 disabled:opacity-40 transition-colors"
+            onclick={() => gallery.selectedImage && void bgRemoval.runForGalleryImage(gallery.selectedImage, { openInLightbox: true })}
+          >
+            {#if bgRemoval.running}
+              <Spinner size="h-4 w-4" />
+            {:else}
+              <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+            {/if}
+          </button>
+          {#if connection.connected}
+            <button
+              title={locale.t("gallery.extract_depth")}
+              aria-label={locale.t("gallery.extract_depth")}
+              disabled={depthMap.busy}
+              class="flex items-center justify-center w-8 h-8 rounded-lg bg-neutral-800/80 hover:bg-neutral-700 text-neutral-300 hover:text-neutral-100 disabled:opacity-40 transition-colors"
+              onclick={() => gallery.selectedImage && void depthMap.runForGalleryImage(gallery.selectedImage, { openInLightbox: true })}
+            >
+              {#if depthMap.running}
+                <Spinner size="h-4 w-4" />
+              {:else}
+                <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 3 4 8 5-5 5 15H2L8 3z"/></svg>
+              {/if}
+            </button>
+          {/if}
+        {/if}
         {#if !generation.isNovelAi && !generation.isComfyPartner && (!gallery.selectedImage || !isVideoImage(gallery.selectedImage))}
           <button
             title={locale.t("gallery.use_as_control")}
@@ -5774,6 +6194,10 @@
           density="full"
           filename={gallery.selectedImage?.gallery_filename}
           onContextMenu={openLightboxContextMenu}
+          onExtend={() => {
+            gallery.closeLightbox();
+            openGenerationWorkspace("video");
+          }}
         />
       {:else if gallery.lightboxUrl}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -5964,6 +6388,16 @@
 <GlobalErrorModal />
 <WhatsNewModal />
 <ShortcutCheatSheetModal onCustomize={openShortcutsSettings} />
+<CommandPaletteModal
+  {currentPage}
+  {canUseModelhub}
+  model3dEnabled={model3d.enabled}
+  onNavigate={handlePaletteNavigate}
+  onToggleTheme={() => {
+    void toggleThemeFromPalette();
+  }}
+  onOpenShortcuts={() => shortcuts.openCheatSheet()}
+/>
 
 {#if showBugReport}
   <ReportErrorModal error={userInitiatedReport} generic onclose={() => (showBugReport = false)} />

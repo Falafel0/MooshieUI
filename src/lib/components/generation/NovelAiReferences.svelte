@@ -8,6 +8,7 @@
    * section be silently dropped: whichever list lost out is dimmed, with the
    * reason spelled out above both.
    */
+  import { enhanceChat } from "../../stores/enhanceChat.svelte.js";
   import { generation } from "../../stores/generation.svelte.js";
   import { gallery } from "../../stores/gallery.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
@@ -15,6 +16,7 @@
   import { novelai } from "../../stores/novelai.svelte.js";
   import { savedCharacters, type SavedCharacter } from "../../stores/savedCharacters.svelte.js";
   import { exportCharacterImage } from "../../utils/characterImageExport.js";
+  import { restitchLastPr } from "../../utils/enhanceStitchPr.js";
   import { sortCharacters } from "../../utils/characterSort.js";
   import {
     downloadModel,
@@ -48,10 +50,13 @@
   import { portal } from "../../utils/portal.js";
   import { scrollCapture } from "../../utils/scrollCapture.js";
   import { VIBE_ENCODE_COST } from "../../utils/novelaiCost.js";
+  import { openCreateCharacterSheetModal } from "../../utils/characterFromPreciseRefs.js";
+  import { selectActivePreciseRefsForCharacterSheet } from "../../utils/characterFromPreciseRefsLogic.js";
   import { CHECKERBOARD_CLASS } from "../../utils/transparentBackdrop.js";
   import GalleryPickerModal from "../gallery/GalleryPickerModal.svelte";
   import EditableValue from "../ui/EditableValue.svelte";
   import InfoTip from "../ui/InfoTip.svelte";
+  import Spinner from "../ui/Spinner.svelte";
   import NovelAiReferenceSheetPreview from "./NovelAiReferenceSheetPreview.svelte";
   import type { NovelAiDirectorReference, NovelAiVibe, OutputImage } from "../../types/index.js";
 
@@ -123,6 +128,14 @@
     !supportsOutfits && references.some((r) => r.enabled !== false && r.description === NAI_REF_OUTFIT),
   );
   const hasActiveReference = $derived(references.some((r) => r.enabled !== false));
+  const activeSheetRefs = $derived(
+    selectActivePreciseRefsForCharacterSheet(novelAiModel, references, vibes.length),
+  );
+  const canCreateCharacterFromRefs = $derived(
+    activeSheetRefs.hasCharacterRef &&
+      generation.supportsNovelAiPreciseReference &&
+      generation.mode !== "video",
+  );
   const anySupported = $derived(
     generation.supportsNovelAiVibeTransfer || generation.supportsNovelAiPreciseReference,
   );
@@ -619,6 +632,9 @@
           {@const sourceChar = reference.source_character_id
             ? savedCharacters.characters.find((c) => c.id === reference.source_character_id) ?? null
             : null}
+          {@const stitchedTitle = reference.stitched_temporary
+            ? (reference.stitched_character_labels ?? []).join(" + ")
+            : null}
           {@const refGalleryFilename = resolveDirectorRefGalleryFilename(reference, sourceChar)}
           {@const strengthInputId = `${uid}-ref-strength-${index}`}
           {@const fidelityInputId = `${uid}-ref-fidelity-${index}`}
@@ -636,7 +652,7 @@
                 zoomedItem = {
                   src: novelAiBase64ToSrc(reference.image),
                   bareBase64: reference.image,
-                  name: sourceChar?.name,
+                  name: stitchedTitle || sourceChar?.name,
                   index: references.length > 1 ? index + 1 : undefined,
                   galleryFilename: refGalleryFilename,
                 };
@@ -687,7 +703,7 @@
                   aria-label={locale.t("characters.image.export_ref_tip")}
                   onclick={() =>
                     void exportCharacterImage({
-                      name: sourceChar?.name,
+                      name: stitchedTitle || sourceChar?.name,
                       fallbackPrefix: "precise",
                       kind: "reference",
                       index: references.length > 1 ? index + 1 : undefined,
@@ -706,7 +722,32 @@
                   {locale.t("generation.novelai.reference.remove")}
                 </button>
               </div>
-              {#if (baseDescription !== NAI_REF_STYLE && (savedCharacters.currentCharacters.length > 0 || sourceChar)) || (showMultiCharIsolation && multiCharCfg.enabled && baseDescription !== NAI_REF_STYLE)}
+              {#if reference.stitched_temporary}
+                <div class="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                  <span class="min-w-0 truncate text-neutral-300">
+                    {stitchedTitle || locale.t("generation.novelai.reference.desc_character")}
+                    <span class="text-neutral-500"> · {locale.t("generation.novelai.reference.stitch_temporary")}</span>
+                  </span>
+                  {#if novelai.lastStitchPrReplay}
+                    <button
+                      type="button"
+                      class="shrink-0 rounded border border-neutral-700 px-1.5 py-0.5 text-[10px] text-neutral-300 hover:bg-neutral-800 hover:text-white disabled:opacity-40"
+                      disabled={novelai.stitchPrJob !== null}
+                      title={locale.t("generation.novelai.reference.stitch_restitch_tip")}
+                      onclick={() => {
+                        const tabId = enhanceChat.activeTabId;
+                        void restitchLastPr({
+                          tabId,
+                          isTabStillActive: () =>
+                            !tabId || !enhanceChat.activeTabId || enhanceChat.activeTabId === tabId,
+                        });
+                      }}
+                    >
+                      {locale.t("generation.novelai.reference.stitch_restitch")}
+                    </button>
+                  {/if}
+                </div>
+              {:else if (baseDescription !== NAI_REF_STYLE && (savedCharacters.currentCharacters.length > 0 || sourceChar)) || (showMultiCharIsolation && multiCharCfg.enabled && baseDescription !== NAI_REF_STYLE)}
                 <div class="flex flex-wrap items-center gap-1.5">
                   {#if baseDescription !== NAI_REF_STYLE && (savedCharacters.currentCharacters.length > 0 || sourceChar)}
                     <select
@@ -864,6 +905,28 @@
             </div>
           </div>
         {/each}
+
+        {#if canCreateCharacterFromRefs}
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="flex-1 h-7 px-2.5 text-[11px] font-medium rounded-md border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+              disabled={savedCharacters.creatingFromPreciseRefs || !generation.checkpoint}
+              onclick={() => openCreateCharacterSheetModal()}
+            >
+              {#if savedCharacters.creatingFromPreciseRefs}
+                <Spinner size="w-3 h-3" />
+                <span>{locale.t("generation.novelai.reference.create_character_sheet_busy")}</span>
+              {:else}
+                <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
+                <span>{locale.t("generation.novelai.reference.create_character_sheet")}</span>
+              {/if}
+            </button>
+            <InfoTip
+              text={locale.t("generation.novelai.reference.create_character_sheet_tip")}
+            />
+          </div>
+        {/if}
 
         {#if showMultiCharIsolation}
           <div class="rounded-lg border border-neutral-800 bg-neutral-900/40 p-2.5 space-y-2.5">

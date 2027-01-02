@@ -447,7 +447,15 @@ export async function generateCharacterPortrait(
   // The character box, while the selected model still takes one. When the
   // model was switched since the dialog opened, or the box was emptied, the
   // character goes back into the main prompt and its UC into the main UC.
-  const box = prompts.character?.positive.trim() && portraitUsesCharacterBox() ? prompts.character : null;
+  // Turnaround sheets still allocate positioned Front/Side/Back slots even
+  // when guided purely by Precise References with an empty character prompt.
+  const usesBox = portraitUsesCharacterBox();
+  const useSheetTurnaroundBox =
+    framing === "sheet" && usesBox && prompts.character != null;
+  const box =
+    (prompts.character?.positive.trim() || useSheetTurnaroundBox) && usesBox
+      ? prompts.character!
+      : null;
   const boxNegative = !!box && !!generation.novelAiModel?.characterNegatives;
   const mainPositive = box ? prompts.positive : joinParts([prompts.positive, prompts.character?.positive ?? ""]);
   const mainNegative = boxNegative
@@ -485,6 +493,7 @@ export async function generateCharacterPortrait(
   params.upscale_enabled = false;
   params.save_pre_upscale_image = false;
   params.controlnet = null;
+  params.controlnets = [];
   params.positive_regions = [];
   params.style_transfer_enabled = false;
   params.style_ref_enabled = false;
@@ -660,6 +669,7 @@ export async function applyCharacterGeneratedReference(
         thumbnail: images.thumbnail,
         reference: images.reference,
         description: opts?.description,
+        ...(opts?.framing ? { framing: opts.framing } : {}),
         ...(image.gallery_filename ? { galleryFilename: image.gallery_filename } : {}),
       },
     ],

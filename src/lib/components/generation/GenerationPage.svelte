@@ -66,6 +66,8 @@
   import type { ContextMenuItem } from "../ui/ContextMenu.svelte";
   import InterrogateModal from "./InterrogateModal.svelte";
   import NovelAiImportModal from "./NovelAiImportModal.svelte";
+  import CreateCharacterSheetModal from "./CreateCharacterSheetModal.svelte";
+  import { OPEN_CREATE_CHARACTER_SHEET_EVENT } from "../../utils/characterFromPreciseRefs.js";
   import { interrogateGalleryImage, interrogateImage } from "../../utils/api.js";
   import { ipcListen, isTauri } from "../../utils/ipc.js";
   import { progress } from "../../stores/progress.svelte.js";
@@ -132,6 +134,7 @@
   let imagePasteTarget = $state<"input" | "mask" | null>(null);
   let promptsSectionOpen = $state(true);
   let regionalPromptModalOpen = $state(false);
+  let createCharacterSheetOpen = $state(false);
 
   /** Which section (or "preview") currently has an image dragged over it */
   let metadataDropTarget = $state<string | null>(null);
@@ -419,7 +422,9 @@
       return `${steps} ${locale.t('generation.sampler.steps').toLowerCase()} · ${locale.formatDecimal(generation.cfg, 1)}`;
     }
     if (section === "controlnet") {
-      return generation.controlnetEnabled ? locale.t('common.on') : locale.t('common.off');
+      if (!generation.controlnetEnabled) return locale.t('common.off');
+      const count = generation.controlnetSlots.filter((s) => s.enabled).length;
+      return count > 1 ? `${count} · ${locale.t('common.on')}` : locale.t('common.on');
     }
     if (section === "styleTransfer") {
       return generation.styleTransferEnabled ? locale.t('common.on') : locale.t('common.off');
@@ -437,8 +442,18 @@
     }
     if (section === "upscaleHistory") {
       if (!generation.upscaleEnabled) return locale.t('common.off');
+      if (generation.isNovelAi && generation.upscaleMethod === "novelai_enhance") {
+        const s = generation.novelaiSettings.enhance.scale;
+        const scaleKey =
+          s === "max"
+            ? "novelai.enhance.scale_max"
+            : s === "1.5x"
+              ? "novelai.enhance.scale_1_5x"
+              : "novelai.enhance.scale_1x";
+        return `${locale.t('common.on')} · ${locale.t('generation.upscale.summary_nai_enhance', { scale: locale.t(scaleKey) })}`;
+      }
       const scale =
-        generation.upscaleMethod === 'model' && generation.upscaleTargetScaleEnabled
+        generation.effectiveUpscaleMethod === 'model' && generation.upscaleTargetScaleEnabled
           ? generation.upscaleTargetScale
           : generation.upscaleScale;
       return `${locale.t('common.on')} · ${locale.formatDecimal(scale, 1)}×`;
@@ -611,6 +626,17 @@
     };
     window.addEventListener("mooshie:open-characters-panel", handler);
     return () => window.removeEventListener("mooshie:open-characters-panel", handler);
+  });
+
+  $effect(() => {
+    const handler = () => {
+      showInterrogateModal = false;
+      regionalPromptModalOpen = false;
+      mobileBottomPeek = null;
+      createCharacterSheetOpen = true;
+    };
+    window.addEventListener(OPEN_CREATE_CHARACTER_SHEET_EVENT, handler);
+    return () => window.removeEventListener(OPEN_CREATE_CHARACTER_SHEET_EVENT, handler);
   });
 
   let collapseSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3053,6 +3079,10 @@
 
   {#if regionalPromptModalOpen}
     <RegionalPromptModal onclose={() => (regionalPromptModalOpen = false)} />
+  {/if}
+
+  {#if createCharacterSheetOpen}
+    <CreateCharacterSheetModal onclose={() => { createCharacterSheetOpen = false; }} />
   {/if}
 
   <!-- Staged by any drop or paste of a NovelAI image, wherever it landed. -->

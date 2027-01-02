@@ -177,6 +177,11 @@ jobs:
           npx esbuild scripts/tests/imageEditorOps.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/imageEditorOps.test.mjs" --log-level=warning
           node --test "$RUNNER_TEMP/imageEditorOps.test.mjs"
 
+      - name: Workspace recovery logic tests
+        run: |
+          npx esbuild scripts/tests/workspaceRecovery.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/workspaceRecovery.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/workspaceRecovery.test.mjs"
+
       - name: Sample character tests
         run: |
           npx esbuild scripts/tests/sampleCharacters.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/sampleCharacters.test.mjs" --log-level=warning
@@ -277,6 +282,21 @@ jobs:
           npx esbuild scripts/tests/promptQualityStrip.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/promptQualityStrip.test.mjs" --log-level=warning
           node --test "$RUNNER_TEMP/promptQualityStrip.test.mjs"
 
+      - name: Model parameter memory tests
+        run: |
+          npx esbuild scripts/tests/modelParamMemory.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/modelParamMemory.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/modelParamMemory.test.mjs"
+
+      - name: Command palette search tests
+        run: |
+          npx esbuild scripts/tests/commandPalette.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/commandPalette.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/commandPalette.test.mjs"
+
+      - name: Prompt diff helper tests
+        run: |
+          npx esbuild scripts/tests/promptDiff.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/promptDiff.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/promptDiff.test.mjs"
+
       - name: Changelog release notes tests
         run: |
           npx esbuild scripts/tests/changelog.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/changelog.test.mjs" --log-level=warning
@@ -316,6 +336,16 @@ jobs:
         run: |
           npx esbuild scripts/tests/characterPreciseRef.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/characterPreciseRef.test.mjs" --log-level=warning
           node --test "$RUNNER_TEMP/characterPreciseRef.test.mjs"
+
+      - name: Enhance Stitch PR tests
+        run: |
+          npx esbuild scripts/tests/enhanceStitchPr.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/enhanceStitchPr.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/enhanceStitchPr.test.mjs"
+
+      - name: Character from Precise References tests
+        run: |
+          npx esbuild scripts/tests/characterFromPreciseRefs.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/characterFromPreciseRefs.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/characterFromPreciseRefs.test.mjs"
 
       - name: Tagger format tests
         run: |
@@ -377,6 +407,21 @@ jobs:
           npx esbuild scripts/tests/controlnetIntents.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/controlnetIntents.test.mjs" --log-level=warning
           node --test "$RUNNER_TEMP/controlnetIntents.test.mjs"
 
+      - name: ControlNet map edit and depth tests
+        run: |
+          npx esbuild scripts/tests/controlnetMapEdit.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/controlnetMapEdit.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/controlnetMapEdit.test.mjs"
+
+      - name: ControlNet slot normalization tests
+        run: |
+          npx esbuild scripts/tests/controlnetSlots.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/controlnetSlots.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/controlnetSlots.test.mjs"
+
+      - name: Gallery batch helper tests
+        run: |
+          npx esbuild scripts/tests/galleryBatch.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/galleryBatch.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/galleryBatch.test.mjs"
+
       - name: SAM3 mask utility tests
         run: |
           npx esbuild scripts/tests/sam3.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/sam3.test.mjs" --log-level=warning
@@ -401,6 +446,16 @@ jobs:
         run: |
           npx esbuild scripts/tests/h3Prompt.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/h3Prompt.test.mjs" --log-level=warning
           node --test "$RUNNER_TEMP/h3Prompt.test.mjs"
+
+      - name: NovelAI Enhance helper tests
+        run: |
+          npx esbuild scripts/tests/novelaiEnhance.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/novelaiEnhance.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/novelaiEnhance.test.mjs"
+
+      - name: Artist preview tests
+        run: |
+          npx esbuild scripts/tests/artistPreview.test.ts --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/artistPreview.test.mjs" --log-level=warning
+          node --test "$RUNNER_TEMP/artistPreview.test.mjs"
 
       - name: Release artifact checks
         run: python3 -m unittest discover -s scripts -p test_release_artifacts.py
