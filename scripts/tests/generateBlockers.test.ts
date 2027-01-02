@@ -299,3 +299,68 @@ test("evaluateGenerateBlockers respects editReferenceSlotCount in image_edit mod
     ["missing_input_image"],
   );
 });
+
+test("evaluateGenerateBlockers flags unsupported_image_edit_model and skips missing_input_image", () => {
+  const report = evaluateGenerateBlockers(
+    baseCtx({
+      mode: "image_edit",
+      supportsImageEditMode: false,
+      editReferenceImages: [null, null],
+    }),
+  );
+  assert.deepEqual(
+    report.blockers.map((b) => b.id),
+    ["unsupported_image_edit_model"],
+  );
+});
+
+test("evaluateGenerateBlockers blocks blank canvas when hasCanvasBaseImage is false", () => {
+  const blankInpaint = evaluateGenerateBlockers(
+    baseCtx({
+      mode: "inpainting",
+      inputImage: null,
+      isCanvasMode: true,
+      hasCanvasBaseImage: false,
+    }),
+  );
+  assert.deepEqual(
+    blankInpaint.blockers.map((b) => b.id),
+    ["missing_input_image"],
+  );
+
+  const blankImg2img = evaluateGenerateBlockers(
+    baseCtx({
+      mode: "img2img",
+      inputImage: null,
+      isCanvasMode: true,
+      hasCanvasBaseImage: false,
+    }),
+  );
+  assert.deepEqual(
+    blankImg2img.blockers.map((b) => b.id),
+    ["missing_input_image"],
+  );
+});
+
+test("evaluateGenerateBlockers restricts paused bypass to inpainting", () => {
+  const pausedImg2img = evaluateGenerateBlockers(
+    baseCtx({
+      mode: "img2img",
+      inputImage: null,
+      isPaused: true,
+    }),
+  );
+  assert.deepEqual(
+    pausedImg2img.blockers.map((b) => b.id),
+    ["missing_input_image"],
+  );
+
+  const pausedInpaint = evaluateGenerateBlockers(
+    baseCtx({
+      mode: "inpainting",
+      inputImage: null,
+      isPaused: true,
+    }),
+  );
+  assert.deepEqual(pausedInpaint.blockers, []);
+});

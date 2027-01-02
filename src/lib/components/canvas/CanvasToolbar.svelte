@@ -87,7 +87,7 @@
   }
 
   function handleKeyDown(e: KeyboardEvent) {
-    if (!canvas.isPointerOverStage) return;
+    if (!canvas.isCanvasMode) return;
     if (e.defaultPrevented || document.querySelector("[data-modal-open]")) return;
 
     if (isTypingTarget(e.target)) return;
@@ -236,6 +236,13 @@
       title={locale.t('canvas.reset_zoom')}
     >
       1:1
+    </button>
+    <button
+      onclick={() => canvas.requestZoomToFit()}
+      class="text-[10px] px-1.5 py-0.5 rounded text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800"
+      title="Fit"
+    >
+      Fit
     </button>
   </div>
 </div>

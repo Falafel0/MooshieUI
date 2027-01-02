@@ -220,9 +220,20 @@
     thumbTimers.clear();
     canvasHistory.setOnRestored(null);
     canvas.setSam3Handlers(null, null);
+    canvas.setThumbRefresher(null);
     if (stage) {
+      if (canvas.canvasWidth > 0 && canvas.canvasHeight > 0) {
+        for (const [id, kLayer] of konvaLayers) {
+          if (kLayer.getChildren().length === 0) continue;
+          const exported = getLayerCanvas(id);
+          if (exported) {
+            canvas.cacheLayerCanvas(id, exported);
+          }
+        }
+      }
       stage.destroy();
       stage = null;
+      konvaLayers.clear();
     }
   });
 
@@ -263,7 +274,12 @@
     if (pixel[3] > 0) {
       const hex = `#${pixel[0].toString(16).padStart(2, "0")}${pixel[1].toString(16).padStart(2, "0")}${pixel[2].toString(16).padStart(2, "0")}`;
       tooltipColor = hex;
-      tooltipPos = { x: pointerPos.x + 15, y: pointerPos.y + 15 };
+      const maxX = Math.max(4, containerW - 180);
+      const maxY = Math.max(4, containerH - 42);
+      tooltipPos = {
+        x: Math.max(4, Math.min(maxX, pointerPos.x + 15)),
+        y: Math.max(4, Math.min(maxY, pointerPos.y + 15)),
+      };
       tooltipVisible = true;
     } else {
       tooltipVisible = false;
@@ -317,6 +333,7 @@
     uiLayer.add(sam3PointsGroup);
 
     canvas.setSam3Handlers(getSam3SourceCanvas, applySam3MaskCanvas);
+    canvas.setThumbRefresher(scheduleThumbRefresh);
 
     brushCursor = new Konva.Circle({
       radius: canvas.brushSettings.size / 2,
@@ -328,12 +345,35 @@
     });
     uiLayer.add(brushCursor);
 
+    canvasHistory.clear();
     canvasHistory.setRefs(konvaLayers, canvas.canvasWidth, canvas.canvasHeight);
     canvasHistory.setOnRestored((layerIds) => {
       for (const id of layerIds) scheduleThumbRefresh(id);
       refreshCropBoxOverlay();
       scheduleCanvasRecovery();
     });
+
+    const cachedCanvases = canvas.consumeCachedLayerCanvases();
+    for (const [id, imgCanvas] of cachedCanvases) {
+      const kLayer = konvaLayers.get(id);
+      if (!kLayer) {
+        imgCanvas.width = 0;
+        imgCanvas.height = 0;
+        continue;
+      }
+      kLayer.add(
+        new Konva.Image({
+          image: imgCanvas,
+          x: 0,
+          y: 0,
+          width: canvas.canvasWidth,
+          height: canvas.canvasHeight,
+          listening: false,
+        }),
+      );
+      kLayer.batchDraw();
+      scheduleThumbRefresh(id);
+    }
 
     applyViewport();
     canvas.zoomToFit(containerW, containerH);
@@ -351,7 +391,24 @@
     updatePendingResultImage(
       !canvas.compareOriginal ? canvas.pendingResultPreviewUrl : null,
     );
-    void processHydrationQueue(canvas.consumeLayerHydrations());
+    const pendingHydrations = canvas.consumeLayerHydrations();
+    const baseLayer = canvas.baseLayer;
+    const hasPendingBaseHydration = Boolean(
+      baseLayer && pendingHydrations.some((r) => r.layerId === baseLayer.id),
+    );
+    if (
+      baseLayer &&
+      canvas.baseImageUrl &&
+      !hasPendingBaseHydration &&
+      (konvaLayers.get(baseLayer.id)?.getChildren().length ?? 0) === 0
+    ) {
+      pendingHydrations.push({
+        layerId: baseLayer.id,
+        url: canvas.baseImageUrl,
+        replace: true,
+      });
+    }
+    void processHydrationQueue(pendingHydrations);
     void processDuplicateQueue(canvas.consumeLayerDuplicates());
     void processMergeQueue(canvas.consumeLayerMerges());
     refreshCropBoxOverlay();
@@ -712,7 +769,7 @@
     kLayer: Konva.Layer;
   } | null {
     const layer = canvas.activeLayer;
-    if (!layer || layer.locked) return null;
+    if (!layer || layer.locked || !layer.visible) return null;
 
     const kLayer = getActiveKonvaLayer();
     if (!kLayer) return null;
@@ -954,6 +1011,8 @@
         continue;
       }
 
+      canvasHistory.snapshot(req.targetId);
+
       const merged = document.createElement("canvas");
       merged.width = canvas.canvasWidth;
       merged.height = canvas.canvasHeight;
@@ -981,6 +1040,8 @@
       scheduleThumbRefresh(req.targetId);
       canvas.removeLayer(req.sourceId);
     }
+    refreshCropBoxOverlay();
+    scheduleCanvasRecovery();
   }
 
   async function restoreMaskFromSnapshot(url: string) {
@@ -1148,6 +1209,7 @@
 
     if (canvas.activeTool === "sam3" && (evt.button === 0 || evt.button === 2)) {
       e.evt.preventDefault();
+      if (!canvas.sam3Installed) return;
       const pos = getCanvasPos(e);
       if (!pos) return;
       const positive = evt.button === 0 && !evt.altKey;
@@ -1289,7 +1351,9 @@
 
     if (brushCursor && canvasPos) {
       const tool = activeStrokeTool ?? canvas.activeTool;
-      const showCursor = tool === "brush" || tool === "eraser";
+      const layer = canvas.activeLayer;
+      const canDrawOnLayer = Boolean(layer && !layer.locked && layer.visible);
+      const showCursor = (tool === "brush" || tool === "eraser") && canDrawOnLayer;
       const { zoom, panX, panY } = canvas.viewport;
       pendingCursorScreen = {
         x: canvasPos.x * zoom + panX,
@@ -1531,6 +1595,7 @@
 
     if (isSpacePanning) {
       isSpacePanning = false;
+      panHoldKey = null;
       canvas.restorePreviousTool();
     }
 
@@ -1544,10 +1609,16 @@
         cancelAnimationFrame(strokeDrawRaf);
         strokeDrawRaf = null;
       }
+      currentLine?.getLayer()?.batchDraw();
+      const strokeLayerId = currentLine?.getLayer()?.id();
       isDrawing = false;
       currentLine = null;
       strokePoints = [];
       activeStrokeTool = null;
+      if (strokeLayerId) scheduleThumbRefresh(strokeLayerId);
+      refreshCropBoxOverlay();
+      void autoCommitMaskIfNeeded();
+      scheduleCanvasRecovery();
     }
 
     if (isDrawingRect) {
@@ -1626,7 +1697,7 @@
       return;
     }
 
-    if (!canvas.isPointerOverStage) return;
+    if (!canvas.isCanvasMode) return;
     if (e.defaultPrevented || document.querySelector("[data-modal-open]") || isTypingTarget(e.target)) return;
 
     if (shortcuts.matches("canvas.pan_hold", e) && !isSpacePanning && !e.repeat) {
@@ -1663,6 +1734,20 @@
     if (isAltEyedropper && !e.altKey) {
       isAltEyedropper = false;
       canvas.restorePreviousTool();
+    }
+  }
+
+  function handleWindowBlur() {
+    const needRestore = isAltEyedropper || isSpacePanning;
+    isAltEyedropper = false;
+    isSpacePanning = false;
+    panHoldKey = null;
+    if (needRestore) {
+      canvas.restorePreviousTool();
+    }
+    if (isPanning) {
+      isPanning = false;
+      lastPointerPos = null;
     }
   }
 
@@ -1746,6 +1831,16 @@
   $effect(() => {
     void canvas.viewport;
     scheduleViewportApply();
+  });
+
+  let lastFitRequest = canvas.fitRequestCount;
+  $effect(() => {
+    const req = canvas.fitRequestCount;
+    if (req === lastFitRequest) return;
+    lastFitRequest = req;
+    if (!stage || containerW <= 0 || containerH <= 0) return;
+    canvas.zoomToFit(containerW, containerH);
+    applyViewport();
   });
 
   $effect(() => {
@@ -2349,22 +2444,33 @@
   function getCursorClass(): string {
     const tool = canvas.activeTool;
     if (isPanning || tool === "view") return "cursor-grab";
+    if (
+      tool === "brush" ||
+      tool === "eraser" ||
+      tool === "rectFill" ||
+      tool === "lasso"
+    ) {
+      const layer = canvas.activeLayer;
+      if (!layer || layer.locked || !layer.visible) return "cursor-not-allowed";
+    }
     if (tool === "move") return "cursor-move";
-    if (tool === "eyedropper" || tool === "lasso" || tool === "sam3") return "cursor-crosshair";
+    if (tool === "sam3") return canvas.sam3Installed ? "cursor-crosshair" : "cursor-not-allowed";
+    if (tool === "eyedropper" || tool === "lasso") return "cursor-crosshair";
     if (tool === "brush" || tool === "eraser") return "cursor-none";
     return "cursor-default";
   }
 </script>
 
-<svelte:window onkeydown={handleKeyDown} onkeyup={handleKeyUp} />
+<svelte:window onkeydown={handleKeyDown} onkeyup={handleKeyUp} onblur={handleWindowBlur} />
 
 <div
   class="w-full h-full relative overflow-hidden bg-neutral-950 {getCursorClass()}"
+  data-drop-zone={generation.mode === "inpainting" ? "img-input" : undefined}
   bind:this={containerEl}
 >
   {#if tooltipVisible}
     <div
-      class="fixed pointer-events-none"
+      class="absolute pointer-events-none"
       style="left: {tooltipPos.x}px; top: {tooltipPos.y}px; z-index: 100;"
     >
       <ColorTooltip color={tooltipColor} />

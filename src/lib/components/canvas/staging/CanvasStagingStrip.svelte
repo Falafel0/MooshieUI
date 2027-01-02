@@ -63,6 +63,12 @@
 
   function previewOnCanvas(image: OutputImage, idx: number) {
     if (!image.url) return;
+    const existing = canvas.resultQueue.find((r) => r.fullPreviewUrl === image.url);
+    if (existing) {
+      canvas.selectInpaintResult(existing.id);
+      selectedFilename = null;
+      return;
+    }
     const candidate = canvas.enqueueInpaintResult({
       fullPreviewUrl: image.url,
       patchPreviewUrl: null,

@@ -57,7 +57,6 @@
   import { formatDeepLinkArtistToken, parseArtistDeepLink } from "./lib/utils/deepLink.js";
   import {
     loadOutputImageForGenerationInput,
-    uploadOutputImageForGenerationInput,
     sendImageToVideoFrame,
     addImageToVideoReference,
     videoReferenceSlotsFree,
@@ -81,7 +80,10 @@
     UPSCALE_ACTION,
     resolveEnhanceDenoise,
   } from "./lib/utils/novelaiEnhance.js";
-  import { prepareOutputImageForEditMode } from "./lib/utils/editImagePreparation.js";
+  import {
+    normalizeGenerationInputBytes,
+    prepareOutputImageForEditMode,
+  } from "./lib/utils/editImagePreparation.js";
   import { shouldSuppressRegionalChainGallerySave, clearRegionalChainGallerySuppress } from "./lib/utils/regionalChainGallery.js";
   import { createDefaultNovelAiSettings, generation } from "./lib/stores/generation.svelte.js";
   import { wildcards } from "./lib/stores/wildcards.svelte.js";
@@ -882,7 +884,11 @@
 
   async function upscaleImage(image: OutputImage) {
     try {
-      generation.inputImage = await uploadOutputImageForGenerationInput(image, "refine_input.png", generation.isNovelAi || generation.isComfyPartner);
+      const source = await loadOutputImageForGenerationInput(image, "refine_input.png");
+      const normalized = await normalizeGenerationInputBytes(source.bytes, source.filename);
+      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
+      generation.inputImage = response.name;
+      canvas.setReferenceImage(normalized.previewUrl);
       generation.mode = "img2img";
       generation.upscaleEnabled = true;
       // Skip the base img2img pass — the user wants to upscale this image
@@ -937,9 +943,19 @@
   ) {
     try {
       const prepared = await prepareOutputImageForEditMode(image, mode);
-      const response = await uploadImageBytes(prepared.uploadBytes, prepared.uploadFilename, generation.isNovelAi || generation.isComfyPartner);
+      const normalized =
+        prepared.normalized ??
+        (mode === "img2img"
+          ? await normalizeGenerationInputBytes(prepared.uploadBytes, prepared.uploadFilename)
+          : null);
+      const uploadBytes = normalized?.bytes ?? prepared.uploadBytes;
+      const uploadFilename = normalized?.filename ?? prepared.uploadFilename;
+      const response = await uploadImageBytes(uploadBytes, uploadFilename, generation.isNovelAi || generation.isComfyPartner);
       generation.inputImage = response.name;
       canvas.clearMask();
+      if (mode === "img2img" && normalized) {
+        canvas.setReferenceImage(normalized.previewUrl);
+      }
       generation.mode = mode;
       generation.upscaleEnabled = false;
       generation.refineOnly = false;
@@ -2130,6 +2146,7 @@
       const name = await uploadModelPreviewImage(url, "model_preview.png");
       generation.inputImage = name;
       canvas.clearMask();
+      canvas.setReferenceImage(url);
       generation.maskImage = null;
       generation.mode = "img2img";
       currentPage = "generate";

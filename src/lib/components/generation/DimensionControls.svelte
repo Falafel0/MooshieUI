@@ -30,6 +30,7 @@
   let aspectW = $state(1);
   let aspectH = $state(1);
   let sideLength = $state(1024);
+  let sideLengthInput = $state("1024");
   let aspectWInput = $state("1");
   let aspectHInput = $state("1");
   let lastSyncedDimensions = "";
@@ -112,6 +113,7 @@
 
     // Keep side-length control aligned with the current generated area.
     sideLength = Math.max(quantum, Math.round(Math.sqrt(w * h) / quantum) * quantum);
+    sideLengthInput = String(sideLength);
   }
 
   // When an input image is loaded, adopt its aspect ratio at the current side
@@ -131,12 +133,7 @@
     lastAppliedKey = key;
     const { w, h } = suggestedAspect;
     untrack(() => {
-      if (
-        generation.resolutionLocked ||
-        generation.mode === "inpainting" ||
-        generation.mode === "outpainting"
-      )
-        return;
+      if (generation.resolutionLocked || generation.mode !== "img2img") return;
       const inferred = inferAspectFromDimensions(w, h);
       applyPreset(inferred.w, inferred.h);
     });
@@ -167,6 +164,7 @@
     // Mark these dimensions as already synced so the $effect doesn't
     // re-infer the aspect ratio and overwrite the user's input.
     lastSyncedDimensions = `${dims.w}x${dims.h}`;
+    generation.saveSettings();
   }
 
   function applyPreset(w: number, h: number) {
@@ -238,6 +236,29 @@
 
   function applySideLength(side: number) {
     sideLength = side;
+    sideLengthInput = String(side);
+    recalc();
+  }
+
+  function onSideLengthInput(value: string) {
+    sideLengthInput = value;
+    const trimmed = value.trim();
+    if (trimmed === "") return;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      sideLength = Math.min(2048, parsed);
+      recalc();
+    }
+  }
+
+  function onSideLengthBlur() {
+    const trimmed = sideLengthInput.trim();
+    const parsed = trimmed === "" ? sideLength : Number(trimmed);
+    const clamped = Number.isFinite(parsed) && parsed > 0
+      ? Math.max(64, Math.min(2048, parsed))
+      : sideLength;
+    sideLength = clamped;
+    sideLengthInput = String(clamped);
     recalc();
   }
 
@@ -491,8 +512,9 @@
           <span class="block text-[10px] text-neutral-500 mb-0.5">{locale.t('generation.dimensions.resolution')}</span>
           <input
             type="number"
-            bind:value={sideLength}
-            oninput={recalc}
+            value={sideLengthInput}
+            oninput={(e) => onSideLengthInput((e.currentTarget as HTMLInputElement).value)}
+            onblur={onSideLengthBlur}
             min="64"
             max="2048"
             step={quantum}

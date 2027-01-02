@@ -14,6 +14,7 @@ export type GenerateBlockerId =
   | "missing_strict_vae"
   | "missing_required_slot"
   | "missing_input_image"
+  | "unsupported_image_edit_model"
   | "missing_novelai_key";
 
 export interface GenerateBlocker {
@@ -61,7 +62,9 @@ export interface GenerateBlockerContext {
   inputImage?: string | null;
   editReferenceImages?: (string | null)[];
   editReferenceSlotCount?: number;
+  supportsImageEditMode?: boolean;
   isCanvasMode?: boolean;
+  hasCanvasBaseImage?: boolean;
   isPaused?: boolean;
   pausedEditArmed?: boolean;
   loras?: readonly GenerateBlockerLora[];
@@ -93,7 +96,10 @@ function hasAnyInputImage(ctx: GenerateBlockerContext): boolean {
     return slots.slice(0, limit).some((img) => !!img && img.trim() !== "");
   }
   if (ctx.mode === "img2img" || ctx.mode === "inpainting" || ctx.mode === "outpainting") {
-    if (ctx.isCanvasMode || ctx.isPaused || ctx.pausedEditArmed) {
+    if (ctx.isCanvasMode) {
+      return ctx.hasCanvasBaseImage !== false;
+    }
+    if (ctx.mode === "inpainting" && (ctx.isPaused || ctx.pausedEditArmed)) {
       return true;
     }
     return Boolean(ctx.inputImage && ctx.inputImage.trim() !== "");
@@ -200,7 +206,9 @@ export function evaluateGenerateBlockers(ctx: GenerateBlockerContext): GenerateB
     }
   }
 
-  if (!hasAnyInputImage(ctx)) {
+  if (ctx.mode === "image_edit" && ctx.supportsImageEditMode === false) {
+    blockers.push({ id: "unsupported_image_edit_model" });
+  } else if (!hasAnyInputImage(ctx)) {
     blockers.push({ id: "missing_input_image" });
   }
 

@@ -35,6 +35,7 @@
   import { h3Guide } from "../../stores/h3Guide.svelte.js";
   import InfoTip from "../ui/InfoTip.svelte";
   import EditableValue from "../ui/EditableValue.svelte";
+  import Spinner from "../ui/Spinner.svelte";
   import ProgressBar from "../progress/ProgressBar.svelte";
   import PreviewImage from "../progress/PreviewImage.svelte";
   import CanvasEditor from "../canvas/CanvasEditor.svelte";
@@ -45,9 +46,10 @@
     addOutputImageAsPreciseReference,
     loadOutputImageForGenerationInput,
     sendImageBytesToImageEdit,
+    sendOutputImageToImageEdit,
     sendImageToTab,
-    uploadOutputImageForGenerationInput,
   } from "../../utils/galleryActions.js";
+  import { imageEditor } from "../../stores/imageEditor.svelte.js";
   import { formatTabTargetLabel, listOtherTabTargets } from "../../utils/sendToTab.js";
   import { generationTabs } from "../../stores/generationTabs.svelte.js";
   import {
@@ -125,16 +127,54 @@
 
   let canvasEditorRef: CanvasEditor | undefined = $state();
   let imagePreviewUrl = $state<string | null>(null);
-  const resolvedImagePreviewUrl = $derived(canvas.baseImageUrl ?? imagePreviewUrl);
+  const resolvedImagePreviewUrl = $derived(
+    generation.mode === "inpainting"
+      ? (canvas.baseImageUrl ?? imagePreviewUrl)
+      : (imagePreviewUrl ?? canvas.referenceImageUrl),
+  );
   let maskPreviewUrl = $state<string | null>(null);
   let uploading = $state(false);
   let imageAspect = $state<{ w: number; h: number } | null>(null);
+  let loadedImageDims = $state<{ width: number; height: number } | null>(null);
   let dragOver = $state(false);
   let maskDragOver = $state(false);
   let imagePasteTarget = $state<"input" | "mask" | null>(null);
   let promptsSectionOpen = $state(true);
   let regionalPromptModalOpen = $state(false);
   let createCharacterSheetOpen = $state(false);
+
+  const inputAspectMismatch = $derived.by(() => {
+    if (
+      generation.mode !== "img2img" ||
+      !loadedImageDims ||
+      loadedImageDims.width <= 0 ||
+      loadedImageDims.height <= 0 ||
+      generation.width <= 0 ||
+      generation.height <= 0
+    ) {
+      return false;
+    }
+    const inRatio = loadedImageDims.width / loadedImageDims.height;
+    const outRatio = generation.width / generation.height;
+    return Math.abs(inRatio - outRatio) / Math.max(inRatio, outRatio) > 0.05;
+  });
+
+  $effect(() => {
+    if (uploading) return;
+    if (!generation.inputImage && !canvas.baseImageUrl) {
+      untrack(() => {
+        if (imagePreviewUrl) {
+          const old = imagePreviewUrl;
+          imagePreviewUrl = null;
+          if (old !== canvas.referenceImageUrl && old.startsWith("blob:")) {
+            URL.revokeObjectURL(old);
+          }
+        }
+        imageAspect = null;
+        loadedImageDims = null;
+      });
+    }
+  });
 
   /** Which section (or "preview") currently has an image dragged over it */
   let metadataDropTarget = $state<string | null>(null);
@@ -413,7 +453,23 @@
       const file = raw.split(/[\\/]/).pop() ?? raw;
       return file.replace(/\.(safetensors|ckpt|pt|gguf)$/i, "");
     }
-    if (section === "dimensions") return `${generation.width}×${generation.height}`;
+    if (section === "dimensions") {
+      if (generation.mode === "inpainting" && canvas.isCanvasMode && canvas.layers.length > 0) {
+        return `${canvas.canvasWidth}×${canvas.canvasHeight}`;
+      }
+      return `${generation.width}×${generation.height}`;
+    }
+    if (section === "imageInputs") {
+      if (loadedImageDims) return `${loadedImageDims.width}×${loadedImageDims.height}`;
+      if (resolvedImagePreviewUrl || generation.inputImage) return locale.t('common.on');
+      return locale.t('common.none');
+    }
+    if (section === "imageEdit") {
+      const refCount = generation.editReferenceImages
+        .slice(0, generation.editReferenceSlotCount)
+        .filter((img) => Boolean(img && img.trim())).length;
+      return refCount > 0 ? `${refCount} ref${refCount === 1 ? "" : "s"}` : locale.t('common.none');
+    }
     if (section === "sampler") {
       const steps =
         generation.isNovelAi && generation.novelAiMediumEffort
@@ -430,7 +486,10 @@
       return generation.styleTransferEnabled ? locale.t('common.on') : locale.t('common.off');
     }
     if (section === "styleRef") {
-      return generation.styleRefEnabled ? locale.t('common.on') : locale.t('common.off');
+      const styleOn = generation.styleRefEnabled;
+      const guideOn = generation.mode === "txt2img" && generation.guideImageEnabled;
+      if (styleOn && guideOn) return `${locale.t('common.on')} · 2`;
+      return styleOn || guideOn ? locale.t('common.on') : locale.t('common.off');
     }
     if (section === "facefix") {
       return generation.facefixEnabled
@@ -597,12 +656,35 @@
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{ width?: number; height?: number }>).detail;
       if (detail?.width && detail?.height) {
-        imageAspect = { w: detail.width, h: detail.height };
+        applyImageGeometry(detail.width, detail.height);
       }
       void revealImageInputSection();
     };
     window.addEventListener("mooshie:reveal-image-input", handler);
     return () => window.removeEventListener("mooshie:reveal-image-input", handler);
+  });
+
+  $effect(() => {
+    const handler = () => {
+      void revealImageEditSection();
+    };
+    window.addEventListener("mooshie:reveal-image-edit", handler);
+    return () => window.removeEventListener("mooshie:reveal-image-edit", handler);
+  });
+
+  $effect(() => {
+    const onBrowse = () => {
+      void browseImage();
+    };
+    const onPaste = () => {
+      void handleImagePaste();
+    };
+    window.addEventListener("mooshie:trigger-image-browse", onBrowse);
+    window.addEventListener("mooshie:trigger-image-paste", onPaste);
+    return () => {
+      window.removeEventListener("mooshie:trigger-image-browse", onBrowse);
+      window.removeEventListener("mooshie:trigger-image-paste", onPaste);
+    };
   });
 
   $effect(() => {
@@ -670,15 +752,37 @@
   // matching preset would. Both backends then fit the source to the request
   // (ComfyUI through the ImageScale node, NovelAI in the client). Inpainting is
   // the one exception, because the mask canvas has to be the image's size.
+  function snapDimensionsToAspect(srcW: number, srcH: number) {
+    if (srcW <= 0 || srcH <= 0) return;
+    const step = generation.isNovelAi ? 64 : 16;
+    const currentArea = Math.max(step * step, (generation.width || 1024) * (generation.height || 1024));
+    const ratio = srcW / srcH;
+    const minDim = generation.isNovelAi ? 64 : 256;
+    const maxDim = generation.isNovelAi ? 2048 : 4096;
+    let nextW = Math.round(Math.sqrt(currentArea * ratio) / step) * step;
+    let nextH = Math.round(Math.sqrt(currentArea / ratio) / step) * step;
+    nextW = Math.max(minDim, Math.min(maxDim, nextW));
+    nextH = Math.max(minDim, Math.min(maxDim, nextH));
+    generation.width = nextW;
+    generation.height = nextH;
+    generation.saveSettings();
+  }
+
   function applyImageGeometry(width: number, height: number) {
     imageAspect = { w: width, h: height };
-    if (generation.mode !== "inpainting" && generation.mode !== "outpainting") return;
-    generation.width = width;
-    generation.height = height;
+    loadedImageDims = { width, height };
+    if (generation.mode === "inpainting" || generation.mode === "outpainting") {
+      generation.width = width;
+      generation.height = height;
+      return;
+    }
+    if (generation.mode === "img2img" && !generation.resolutionLocked) {
+      snapDimensionsToAspect(width, height);
+    }
   }
 
   function applyNormalizedImagePreview(normalized: NormalizedInputImage) {
-    if (imagePreviewUrl && imagePreviewUrl !== canvas.baseImageUrl) {
+    if (imagePreviewUrl && imagePreviewUrl !== canvas.baseImageUrl && imagePreviewUrl !== normalized.previewUrl) {
       URL.revokeObjectURL(imagePreviewUrl);
     }
     imagePreviewUrl = normalized.previewUrl;
@@ -694,6 +798,86 @@
       });
     } else {
       canvas.setReferenceImage(imagePreviewUrl);
+    }
+  }
+
+  async function uploadNormalizedInputWithRollback(normalized: NormalizedInputImage, failToastKey: string) {
+    const wasInpainting = generation.mode === "inpainting";
+    const prevPreview = imagePreviewUrl;
+    const prevRef = canvas.referenceImageUrl;
+    const prevAspect = imageAspect;
+    const prevDims = loadedImageDims;
+    const prevInput = generation.inputImage;
+    const prevBaseUrl = canvas.baseImageUrl;
+    const prevWidth = generation.width;
+    const prevHeight = generation.height;
+    const prevCanvasW = canvas.canvasWidth;
+    const prevCanvasH = canvas.canvasHeight;
+
+    // Optimistic preview (don't revoke prevPreview until upload succeeds)
+    imagePreviewUrl = normalized.previewUrl;
+    applyImageGeometry(normalized.width, normalized.height);
+    if (wasInpainting) {
+      canvas.setBaseLayerImage({
+        previewUrl: normalized.previewUrl,
+        uploadedInputName: null,
+        width: normalized.width,
+        height: normalized.height,
+        preserveLayers: true,
+        markAsOriginal: true,
+      });
+    } else {
+      canvas.setReferenceImage(normalized.previewUrl);
+    }
+
+    try {
+      const response = await uploadImageBytes(
+        normalized.bytes,
+        normalized.filename,
+        generation.isNovelAi || generation.isComfyPartner,
+      );
+      resetStagedInputForManualReplacement();
+      generation.inputImage = response.name;
+      syncInpaintBaseIfNeeded(normalized, response.name);
+      if (
+        prevPreview &&
+        prevPreview !== normalized.previewUrl &&
+        prevPreview !== canvas.baseImageUrl &&
+        prevPreview !== canvas.referenceImageUrl &&
+        !generation.editReferencePreviews.includes(prevPreview) &&
+        prevPreview.startsWith("blob:")
+      ) {
+        URL.revokeObjectURL(prevPreview);
+      }
+    } catch (e) {
+      if (
+        normalized.previewUrl !== prevPreview &&
+        !generation.editReferencePreviews.includes(normalized.previewUrl) &&
+        normalized.previewUrl.startsWith("blob:")
+      ) {
+        URL.revokeObjectURL(normalized.previewUrl);
+      }
+      imagePreviewUrl = prevPreview;
+      imageAspect = prevAspect;
+      loadedImageDims = prevDims;
+      generation.inputImage = prevInput;
+      generation.width = prevWidth;
+      generation.height = prevHeight;
+      if (wasInpainting) {
+        canvas.setBaseLayerImage({
+          previewUrl: prevBaseUrl,
+          uploadedInputName: prevInput,
+          width: prevCanvasW,
+          height: prevCanvasH,
+          preserveLayers: true,
+          markAsOriginal: true,
+        });
+        canvas.setReferenceImage(prevRef);
+      } else {
+        canvas.setReferenceImage(prevRef);
+      }
+      console.error("Failed to upload image:", e);
+      gallery.showToast(locale.t(failToastKey), "error");
     }
   }
 
@@ -748,12 +932,13 @@
         const buf = await file.arrayBuffer();
         const bytes = Array.from(new Uint8Array(buf));
         const normalized = await normalizeGenerationInputBytes(bytes, file.name, inputMaxPixels());
-        resetStagedInputForManualReplacement();
-        applyNormalizedImagePreview(normalized);
-        const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
-        generation.inputImage = response.name;
-        syncInpaintBaseIfNeeded(normalized, response.name);
-      } catch (e) { console.error("Failed to upload image:", e); } finally { uploading = false; }
+        await uploadNormalizedInputWithRollback(normalized, 'gallery.toast.failed_load');
+      } catch (e) {
+        console.error("Failed to upload image:", e);
+        gallery.showToast(locale.t('gallery.toast.failed_load'), "error");
+      } finally {
+        uploading = false;
+      }
       return;
     }
     if (!selected) return;
@@ -766,14 +951,10 @@
       const { readFile } = await import("@tauri-apps/plugin-fs");
       const bytes = Array.from(await readFile(selectedPath));
       const normalized = await normalizeGenerationInputBytes(bytes, getFilenameFromPath(selectedPath), inputMaxPixels());
-      resetStagedInputForManualReplacement();
-      applyNormalizedImagePreview(normalized);
-
-      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
-      generation.inputImage = response.name;
-      syncInpaintBaseIfNeeded(normalized, response.name);
+      await uploadNormalizedInputWithRollback(normalized, 'gallery.toast.failed_load');
     } catch (e) {
       console.error("Failed to upload image:", e);
+      gallery.showToast(locale.t('gallery.toast.failed_load'), "error");
     } finally {
       uploading = false;
     }
@@ -855,12 +1036,7 @@
       const buffer = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buffer));
       const normalized = await normalizeGenerationInputBytes(bytes, file.name || "dropped_image.png", inputMaxPixels());
-      resetStagedInputForManualReplacement();
-      applyNormalizedImagePreview(normalized);
-
-      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
-      generation.inputImage = response.name;
-      syncInpaintBaseIfNeeded(normalized, response.name);
+      await uploadNormalizedInputWithRollback(normalized, 'generation.toast.failed_drop');
     } catch (e) {
       console.error("Failed to handle dropped image:", e);
       gallery.showToast(locale.t('generation.toast.failed_drop'), "error");
@@ -903,15 +1079,15 @@
       const bytes = file
         ? Array.from(new Uint8Array(await file.arrayBuffer()))
         : await readClipboardImageSafe();
+      if (!bytes || bytes.length === 0) {
+        gallery.showToast(locale.t('gallery.toast.failed_load'), "error");
+        return;
+      }
       const normalized = await normalizeGenerationInputBytes(bytes, file?.name || "pasted_image.png", inputMaxPixels());
-      resetStagedInputForManualReplacement();
-      applyNormalizedImagePreview(normalized);
-
-      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
-      generation.inputImage = response.name;
-      syncInpaintBaseIfNeeded(normalized, response.name);
+      await uploadNormalizedInputWithRollback(normalized, 'gallery.toast.failed_load');
     } catch (e) {
       console.error("Failed to paste image:", e);
+      gallery.showToast(locale.t('gallery.toast.failed_load'), "error");
     } finally {
       uploading = false;
     }
@@ -937,8 +1113,10 @@
 
   function clearImage() {
     const oldPreview = imagePreviewUrl;
+    const oldRef = canvas.referenceImageUrl;
     imagePreviewUrl = null;
     imageAspect = null;
+    loadedImageDims = null;
     if (generation.mode === "inpainting") {
       // Clear ONLY Base Image + staged/queued results; preserve masks, regions, ControlNet, and other layers
       canvas.setBaseLayerImage({
@@ -948,14 +1126,23 @@
       });
       canvas.clearStaging();
       canvas.clearAllResults();
+      canvas.setReferenceImage(null);
     } else {
       generation.inputImage = null;
       canvas.clearStaging();
       canvas.clearInpaintSession();
       canvas.setReferenceImage(null);
     }
-    if (oldPreview) {
+    if (oldPreview && oldPreview.startsWith("blob:") && !generation.editReferencePreviews.includes(oldPreview)) {
       URL.revokeObjectURL(oldPreview);
+    }
+    if (
+      oldRef &&
+      oldRef !== oldPreview &&
+      oldRef.startsWith("blob:") &&
+      !generation.editReferencePreviews.includes(oldRef)
+    ) {
+      URL.revokeObjectURL(oldRef);
     }
   }
 
@@ -976,6 +1163,12 @@
     sectionRefs['imageInputs']?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
+  async function revealImageEditSection() {
+    imageEditSectionOpen = true;
+    await tick();
+    sectionRefs['imageEdit']?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
   async function revealControlNetSection() {
     controlnetSectionOpen = true;
     await tick();
@@ -991,6 +1184,7 @@
       generation.inputImage = response.name;
       generation.mode = "img2img";
       generation.upscaleEnabled = false;
+      generation.refineOnly = false;
       applyNormalizedImagePreview(normalized);
       gallery.showToast(locale.t('gallery.toast.loaded_img2img'), "success");
       await revealImageInputSection();
@@ -1002,9 +1196,15 @@
 
   async function upscaleImage(image: OutputImage) {
     try {
-      generation.inputImage = await uploadOutputImageForGenerationInput(image, "refine_input.png", generation.isNovelAi || generation.isComfyPartner);
+      const source = await loadOutputImageForGenerationInput(image, "refine_input.png");
+      const normalized = await normalizeGenerationInputBytes(source.bytes, source.filename);
+      resetStagedInputForManualReplacement();
+      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
+      generation.inputImage = response.name;
       generation.mode = "img2img";
       generation.upscaleEnabled = true;
+      generation.refineOnly = true;
+      applyNormalizedImagePreview(normalized);
       gallery.showToast(locale.t('generation.toast.loaded_upscale'), "success");
       await revealImageInputSection();
     } catch (e) {
@@ -1107,7 +1307,11 @@
       { label: locale.t('generation.ctx.get_tags'), action: () => interrogateSessionImage(image) },
       { label: "", action: () => {}, separator: true },
       ...(!isVideoImage(image)
-        ? [{ label: locale.t('gallery.send_to_img2img'), action: () => refineImage(image) }]
+        ? [
+            { label: locale.t('gallery.send_to_img2img'), action: () => refineImage(image) },
+            { label: locale.t('gallery.send_to_image_edit'), action: () => void sendOutputImageToImageEdit(image) },
+            { label: locale.t('gallery.edit'), action: () => imageEditor.open(image, image.thumbnailUrl || image.url || null) },
+          ]
         : []),
       { label: locale.t('generation.ctx.upscale'), action: () => upscaleImage(image) },
       { label: locale.t('generation.ctx.inpaint'), action: () => inpaintImage(image) },
@@ -1683,8 +1887,10 @@
   }
 
   let prevInpaintMode: boolean | null = $state(null);
+  let prevGenerationMode: string | null = $state(null);
   $effect(() => {
-    const isInpainting = generation.mode === "inpainting";
+    const mode = generation.mode;
+    const isInpainting = mode === "inpainting";
     // Auto-open the canvas on entering inpainting; auto-close on leaving.
     // Only act on the transition so a manual toggle within inpainting isn't overridden.
     if (isInpainting && prevInpaintMode !== true) {
@@ -1701,6 +1907,21 @@
       canvas.isCanvasMode = false;
     }
     prevInpaintMode = isInpainting;
+
+    if (mode !== prevGenerationMode) {
+      const isTransition = prevGenerationMode !== null;
+      prevGenerationMode = mode;
+      untrack(() => {
+        if (mode === "txt2img") {
+          imageAspect = null;
+          loadedImageDims = null;
+        } else if (isTransition && mode === "img2img" && !generation.inputImage && !resolvedImagePreviewUrl) {
+          imageSectionOpen = true;
+        } else if (isTransition && mode === "image_edit") {
+          imageEditSectionOpen = true;
+        }
+      });
+    }
   });
 
   function hasFilePayload(dt: DataTransfer | null): boolean {
@@ -1799,6 +2020,12 @@
         } else if (!section && metadataDropTarget) {
           metadataDropTarget = null;
         }
+
+        const el = document.elementFromPoint(cssX, cssY);
+        const zoneEl = !section ? ((el as HTMLElement)?.closest?.("[data-drop-zone]") as HTMLElement | null) : null;
+        const zone = zoneEl?.dataset.dropZone ?? null;
+        dragOver = zone === "img-input";
+        maskDragOver = zone === "mask-input";
       } else if (payload.type === "drop") {
         const cssX = payload.position.x / scaleFactor;
         const cssY = payload.position.y / scaleFactor;
@@ -1806,6 +2033,8 @@
 
         metadataDropTarget = null;
         metadataDropCounters = {};
+        dragOver = false;
+        maskDragOver = false;
 
         const imgPaths = payload.paths.filter(isImagePath);
         const imgPath = imgPaths[0];
@@ -1860,6 +2089,8 @@
       } else if (payload.type === "leave") {
         metadataDropTarget = null;
         metadataDropCounters = {};
+        dragOver = false;
+        maskDragOver = false;
       }
     });
   }
@@ -1961,15 +2192,22 @@
         return;
       }
 
-      if (generation.mode === "image_edit") {
+      if (generation.mode === "image_edit" && generation.supportsImageEditMode) {
         e.preventDefault();
         e.stopPropagation();
-        const clipFile = getClipboardImageFile(e);
-        const bytes = clipFile
-          ? Array.from(new Uint8Array(await clipFile.arrayBuffer()))
-          : await readClipboardImageSafe();
-        if (bytes && bytes.length > 0) {
-          await sendImageBytesToImageEdit(bytes, clipFile?.name || "pasted_reference.png");
+        try {
+          const clipFile = getClipboardImageFile(e);
+          const bytes = clipFile
+            ? Array.from(new Uint8Array(await clipFile.arrayBuffer()))
+            : await readClipboardImageSafe();
+          if (bytes && bytes.length > 0) {
+            await sendImageBytesToImageEdit(bytes, clipFile?.name || "pasted_reference.png");
+          } else {
+            gallery.showToast(locale.t('gallery.toast.failed_load'), "error");
+          }
+        } catch (err) {
+          console.error("Failed to paste image into image edit:", err);
+          gallery.showToast(locale.t('gallery.toast.failed_load'), "error");
         }
         return;
       }
@@ -2148,7 +2386,14 @@
       {@render sectionHeader("dimensions", dimensionsSectionOpen, () => (dimensionsSectionOpen = !dimensionsSectionOpen))}
       {#if dimensionsSectionOpen}
         <div class="px-3 pb-3 pt-0.5 cursor-default">
-          <DimensionControls suggestedAspect={imageAspect} />
+          {#if generation.mode === "inpainting" && canvas.isCanvasMode && canvas.layers.length > 0}
+            <div class="flex items-center justify-between rounded-lg border border-neutral-800 bg-neutral-900/60 px-2.5 py-2 text-xs">
+              <span class="text-neutral-400">Canvas</span>
+              <span class="font-mono tabular-nums text-neutral-200">{canvas.canvasWidth} × {canvas.canvasHeight}</span>
+            </div>
+          {:else}
+            <DimensionControls suggestedAspect={imageAspect} />
+          {/if}
         </div>
       {/if}
       {#if metadataDropTarget === "dimensions"}
@@ -2215,32 +2460,101 @@
               {/if}
             </div>
             {#if resolvedImagePreviewUrl}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div
-                class="relative group h-36 w-full rounded-lg border border-neutral-700 bg-neutral-900/60 flex items-center justify-center overflow-hidden"
-                data-drop-zone="img-input"
-                ondragenter={(e) => { e.preventDefault(); }}
-                ondragover={(e) => { e.preventDefault(); }}
-                ondrop={handleImageDrop}
-              >
-                <img
-                  src={resolvedImagePreviewUrl}
-                  alt={locale.t('generation.image.input')}
-                  class="max-h-full max-w-full object-contain"
-                />
-                <button
-                  class="absolute top-1 right-1 w-6 h-6 flex items-center justify-center rounded bg-neutral-900/80 hover:bg-red-800 text-neutral-300 text-xs opacity-0 group-hover:opacity-100 transition-opacity"
-                  onclick={clearImage}
-                  title={locale.t('common.remove')}
+              <div class="space-y-1.5">
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class="relative group h-36 w-full rounded-lg border flex items-center justify-center overflow-hidden transition-colors {dragOver ? 'border-indigo-500 ring-2 ring-indigo-500/40 bg-indigo-500/10' : 'border-neutral-700 bg-neutral-900/60'}"
+                  data-drop-zone="img-input"
+                  onmouseenter={() => (imagePasteTarget = "input")}
+                  onmouseleave={() => { if (imagePasteTarget === "input") imagePasteTarget = null; }}
+                  ondragenter={(e) => { e.preventDefault(); dragOver = true; }}
+                  ondragover={(e) => { e.preventDefault(); dragOver = true; }}
+                  ondragleave={() => { dragOver = false; }}
+                  ondrop={handleImageDrop}
                 >
-                  &times;
-                </button>
+                  <img
+                    src={resolvedImagePreviewUrl}
+                    alt={locale.t('generation.image.input')}
+                    class="max-h-full max-w-full object-contain {uploading ? 'opacity-40' : ''}"
+                    onload={(e) => {
+                      const img = e.currentTarget as HTMLImageElement;
+                      if (!loadedImageDims && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        loadedImageDims = { width: img.naturalWidth, height: img.naturalHeight };
+                        imageAspect = { w: img.naturalWidth, h: img.naturalHeight };
+                      }
+                    }}
+                  />
+                  {#if uploading}
+                    <div class="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-neutral-950/50">
+                      <Spinner size="w-5 h-5" class="text-indigo-400" />
+                      <span class="text-xs text-neutral-200">{locale.t('generation.image.uploading')}</span>
+                    </div>
+                  {/if}
+                </div>
+                <div class="flex items-center justify-between gap-1.5 flex-wrap">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    {#if generation.mode === "img2img" && loadedImageDims}
+                      <span class="text-[11px] font-mono tabular-nums text-neutral-400">{loadedImageDims.width} × {loadedImageDims.height}</span>
+                      <button
+                        type="button"
+                        onclick={() => loadedImageDims && snapDimensionsToAspect(loadedImageDims.width, loadedImageDims.height)}
+                        class="px-1.5 py-0.5 text-[10px] rounded border border-neutral-700 text-neutral-300 hover:border-indigo-500 hover:text-indigo-200 transition-colors"
+                        title="Match output aspect ratio to input image"
+                      >
+                        Match
+                      </button>
+                      {#if inputAspectMismatch}
+                        <span
+                          class="px-1.5 py-0.5 text-[10px] rounded border border-amber-500/40 bg-amber-500/10 text-amber-300"
+                          title="Output aspect ratio differs from input image by more than 5%"
+                        >
+                          Stretch
+                        </span>
+                      {/if}
+                    {/if}
+                  </div>
+                  <div class="flex items-center gap-1 ml-auto shrink-0">
+                    <button
+                      type="button"
+                      onclick={browseImage}
+                      disabled={uploading}
+                      class="px-1.5 py-0.5 text-[10px] rounded border border-neutral-700 text-neutral-300 hover:border-neutral-500 hover:text-neutral-100 disabled:opacity-40 transition-colors"
+                    >
+                      Replace
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => handleImagePaste()}
+                      disabled={uploading}
+                      class="px-1.5 py-0.5 text-[10px] rounded border border-neutral-700 text-neutral-300 hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-40 transition-colors"
+                    >
+                      {locale.t('common.paste')}
+                    </button>
+                    <button
+                      type="button"
+                      onclick={clearImage}
+                      disabled={uploading}
+                      class="px-1.5 py-0.5 text-[10px] rounded border border-neutral-700 text-neutral-300 hover:border-red-500 hover:text-red-300 disabled:opacity-40 transition-colors"
+                      title={locale.t('common.remove')}
+                    >
+                      {locale.t('common.remove')}
+                    </button>
+                  </div>
+                </div>
               </div>
             {:else}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
                 data-drop-zone="img-input"
-                class="border-2 border-dashed rounded-lg p-4 text-center transition-colors {dragOver ? 'border-indigo-500 bg-indigo-500/10' : 'border-neutral-700 hover:border-neutral-600'}"
+                role="button"
+                tabindex="0"
+                class="border-2 border-dashed rounded-lg p-4 text-center transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500/50 {dragOver ? 'border-indigo-500 bg-indigo-500/10' : 'border-neutral-700 hover:border-neutral-600'}"
+                onclick={browseImage}
+                onkeydown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void browseImage();
+                  }
+                }}
                 onmouseenter={() => (imagePasteTarget = "input")}
                 onmouseleave={() => { if (imagePasteTarget === "input") imagePasteTarget = null; }}
                 ondragenter={(e) => { e.preventDefault(); dragOver = true; }}
@@ -2249,14 +2563,14 @@
                 ondrop={handleImageDrop}
               >
                 {#if uploading}
-                  <div class="w-4 h-4 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+                  <Spinner size="w-4 h-4" class="text-indigo-400 mx-auto mb-2" />
                   <p class="text-xs text-neutral-300">{locale.t('generation.image.uploading')}</p>
                 {:else}
                   <div class="flex items-center justify-center gap-3 flex-wrap">
                     <p class="text-[10px] text-neutral-600">{locale.t('generation.image.drag_drop_or')}</p>
                     <button
                       type="button"
-                      onclick={() => handleImagePaste()}
+                      onclick={(e) => { e.stopPropagation(); void handleImagePaste(); }}
                       class="flex items-center gap-1 text-xs text-emerald-500/70 transition-colors hover:text-emerald-400"
                     >
                       <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" /></svg>
@@ -2265,7 +2579,7 @@
                     <span class="text-neutral-700">|</span>
                     <button
                       type="button"
-                      onclick={browseImage}
+                      onclick={(e) => { e.stopPropagation(); void browseImage(); }}
                       class="text-xs text-neutral-500 hover:text-neutral-300 transition-colors flex items-center gap-1"
                     >
                       <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/></svg>
@@ -2282,9 +2596,15 @@
           {#if generation.isNovelAi}
           <NovelAiImageSettings />
           {:else if !generation.isComfyPartner}
-          <div use:scrollCapture>
+          {@const denoiseSkipped = generation.mode === "img2img" && generation.upscaleEnabled && generation.refineOnly}
+          <div use:scrollCapture class="{denoiseSkipped ? 'opacity-50' : ''}">
             <label class="flex items-center justify-between text-xs text-neutral-400 mb-1">
-              <span>{locale.t('generation.image.denoise')}<InfoTip text={locale.t('generation.image.denoise_tip')} /></span>
+              <span>
+                {locale.t('generation.image.denoise')}<InfoTip text={locale.t('generation.image.denoise_tip')} />
+                {#if denoiseSkipped}
+                  <span class="ml-1 text-[10px] text-amber-300">(Skipped in refine-only)</span>
+                {/if}
+              </span>
               <EditableValue value={generation.denoise} min={0} max={1} step={0.01} decimals={2} onchange={(v) => generation.denoise = v} />
             </label>
             <input
@@ -2293,7 +2613,8 @@
               min="0"
               max="1"
               step="0.01"
-              class="w-full accent-indigo-500"
+              disabled={denoiseSkipped}
+              class="w-full accent-indigo-500 disabled:cursor-not-allowed"
             />
           </div>
           {/if}
@@ -2315,7 +2636,7 @@
             <OutpaintControls imagePreviewUrl={resolvedImagePreviewUrl} {imageAspect} />
           {/if}
 
-          {#if generation.mode === "inpainting"}
+          {#if generation.mode === "inpainting" && !canvas.isCanvasMode}
             <div>
               <div class="flex items-center justify-between mb-1">
                 <p class="text-xs text-neutral-400">{locale.t('generation.inpaint.mask')}</p>
@@ -2455,7 +2776,7 @@
             </div>
           {:else}
             <div class="border-t border-neutral-800 pt-3">
-              <SamplerSettings />
+              <SamplerSettings showBatchSize={mobileFriendly} />
             </div>
 
             <div class="border-t border-neutral-800 pt-3">
@@ -2503,7 +2824,7 @@
       {@render sectionHeader("sampler", samplerSectionOpen, () => (samplerSectionOpen = !samplerSectionOpen))}
       {#if samplerSectionOpen}
         <div class="px-3 pb-3 pt-0.5 space-y-3">
-          <SamplerSettings />
+          <SamplerSettings showBatchSize={mobileFriendly} />
         </div>
       {/if}
       {#if metadataDropTarget === "sampler"}

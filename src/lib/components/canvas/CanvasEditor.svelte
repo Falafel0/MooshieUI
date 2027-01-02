@@ -260,6 +260,32 @@
   <div class="flex-1 min-h-0 relative">
     <CanvasStage bind:this={stageRef} onUserEdit={() => (hasDrawnSinceMount = true)} />
 
+    {#if generation.mode === "inpainting" && !canvas.baseImageUrl && !canvas.pendingRecoveryRestore}
+      <div class="absolute inset-0 z-10 flex items-center justify-center p-4 pointer-events-none">
+        <div class="pointer-events-auto flex flex-col items-center gap-3 rounded-xl border border-neutral-800 bg-neutral-900/90 px-5 py-4 shadow-xl backdrop-blur-sm max-w-xs text-center">
+          <div class="text-xs font-medium text-neutral-200">
+            {locale.t("canvas.layer.base_image")}
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              onclick={() => window.dispatchEvent(new CustomEvent("mooshie:trigger-image-browse"))}
+              class="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors"
+            >
+              {locale.t("generation.image.select_image")}
+            </button>
+            <button
+              type="button"
+              onclick={() => window.dispatchEvent(new CustomEvent("mooshie:trigger-image-paste"))}
+              class="px-3 py-1.5 rounded-md border border-neutral-700 bg-neutral-800 hover:border-neutral-500 text-neutral-200 text-xs font-medium transition-colors"
+            >
+              {locale.t("canvas.base.paste")}
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
     {#if showInpaintPreviewOverlay && generation.mode === "inpainting" && progress.isGenerating}
       <div class="absolute inset-0 z-20 pointer-events-none">
         <div class="absolute right-3 top-3 w-full max-w-xs rounded-xl border border-neutral-700/80 bg-neutral-950/95 shadow-2xl overflow-hidden">

@@ -40,6 +40,14 @@
   );
   const canDelete = $derived(canvas.canDeleteLayer(layer.id));
   const canMergeDown = $derived(canvas.canMergeLayerDown(layer.id));
+  const sameTypeGroup = $derived(
+    canvas.layers
+      .filter((l) => l.type === layer.type && !l.rasterSettings?.isBase)
+      .sort((a, b) => a.order - b.order),
+  );
+  const sameTypeIndex = $derived(sameTypeGroup.findIndex((l) => l.id === layer.id));
+  const canMoveUp = $derived(sameTypeIndex >= 0 && sameTypeIndex < sameTypeGroup.length - 1);
+  const canMoveDown = $derived(sameTypeIndex > 0);
 
   const layerColor = $derived(
     layer.type === "mask"
@@ -311,9 +319,10 @@
           <button
             onclick={(e) => {
               e.stopPropagation();
-              canvas.reorderLayer(layer.id, 'up');
+              if (canMoveUp) canvas.reorderLayer(layer.id, 'up');
             }}
-            class="w-5 h-5 flex items-center justify-center rounded text-neutral-500 hover:text-neutral-200 hover:bg-neutral-700"
+            disabled={!canMoveUp}
+            class="w-5 h-5 flex items-center justify-center rounded text-neutral-500 hover:text-neutral-200 hover:bg-neutral-700 {canMoveUp ? '' : 'opacity-40 cursor-not-allowed'}"
             title={locale.t('canvas.move_up_title')}
           >
             <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
@@ -321,9 +330,10 @@
           <button
             onclick={(e) => {
               e.stopPropagation();
-              canvas.reorderLayer(layer.id, 'down');
+              if (canMoveDown) canvas.reorderLayer(layer.id, 'down');
             }}
-            class="w-5 h-5 flex items-center justify-center rounded text-neutral-500 hover:text-neutral-200 hover:bg-neutral-700"
+            disabled={!canMoveDown}
+            class="w-5 h-5 flex items-center justify-center rounded text-neutral-500 hover:text-neutral-200 hover:bg-neutral-700 {canMoveDown ? '' : 'opacity-40 cursor-not-allowed'}"
             title={locale.t('canvas.move_down_title')}
           >
             <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>

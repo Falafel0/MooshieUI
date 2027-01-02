@@ -136,7 +136,14 @@
   );
 
   const effectiveMethod = $derived(generation.effectiveUpscaleMethod);
-  const isNaiEnhance = $derived(effectiveMethod === NOVELAI_ENHANCE_UPSCALE_METHOD);
+  const showNaiEnhanceOption = $derived(
+    generation.isNovelAi &&
+      generation.mode !== "inpainting" &&
+      generation.mode !== "image_edit",
+  );
+  const isNaiEnhance = $derived(
+    showNaiEnhanceOption && effectiveMethod === NOVELAI_ENHANCE_UPSCALE_METHOD,
+  );
 
   // Keep Opus allowance populated so inline Enhance Anlas quotes do not jump.
   $effect(() => {
@@ -414,7 +421,7 @@
         }}
         class="w-full bg-neutral-800 border border-neutral-700 rounded-lg px-3 py-2 text-sm text-neutral-100 focus:outline-none focus:border-indigo-500 transition-colors"
       >
-        {#if generation.isNovelAi}
+        {#if showNaiEnhanceOption}
           <option value="novelai_enhance">{locale.t('generation.upscale.method_novelai_enhance_option')}</option>
         {/if}
         <option value="model">{locale.t('generation.upscale.method_model_option')}</option>

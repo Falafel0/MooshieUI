@@ -639,7 +639,7 @@
   </div>
 
   <!-- Smart Guidance toggle (hidden for Flux models which use FluxGuidance, and NovelAI which has no ComfyUI guidance hook) -->
-  {#if generation.isFlux}
+  {#if generation.isFlux || generation.isFluxKontext}
     <div use:scrollCapture>
       <label class="flex items-center justify-between text-xs text-neutral-400 mb-1">
         <span>{locale.t('generation.sampler.flux_guidance_label')}<InfoTip text={locale.t('generation.sampler.flux_guidance_tip')} /></span>

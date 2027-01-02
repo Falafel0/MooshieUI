@@ -16,8 +16,8 @@ export interface PreparedEditImage {
   normalized: NormalizedInputImage | null;
 }
 
-/** Cap for img2img inputs (~1 MP). */
-const MAX_INPUT_PIXELS_IMG2IMG = 1024 * 1024;
+/** Cap for img2img inputs (~4 MP). Matches inpaint cap so common sources stay un-resized. */
+const MAX_INPUT_PIXELS_IMG2IMG = 2048 * 2048;
 /** Cap for inpaint inputs (~4 MP). Keeps common sources like 1920x1080 un-resized. */
 export const MAX_INPUT_PIXELS_INPAINT = 2048 * 2048;
 

@@ -104,14 +104,11 @@
     return tabs;
   });
 
-  // Snap to a valid tab whenever the visible set shrinks out from under the
-  // selection (mode switch, or the checkpoints count dropping below the
-  // threshold).
-  $effect(() => {
-    if (!visibleTabs.includes(activeTab)) {
-      activeTab = visibleTabs[0];
-    }
-  });
+  // Keep the user's preferred tab stored, and fall back transiently when the
+  // visible set shrinks out from under it (mode switch, checkpoints count).
+  const effectiveTab = $derived(
+    visibleTabs.includes(activeTab) ? activeTab : visibleTabs[0],
+  );
   const tabLabelKeys: Record<TabId, string> = {
     loras: "bottom_panel.tab.loras",
     checkpoints: "bottom_panel.tab.checkpoints",
@@ -265,13 +262,13 @@
   // viewed so cards can render thumbnails without visiting the gallery page.
   $effect(() => {
     // The Style Creator draws from the same index the Artists tab uses.
-    const wantsIndex = (activeTab === "artists" && !!artistStore) || activeTab === "style_creator";
+    const wantsIndex = (effectiveTab === "artists" && !!artistStore) || effectiveTab === "style_creator";
     if (!wantsIndex) return;
     if (connection.artistGalleryManifestUrl) {
       void gallery.loadArtistIndex(connection.artistGalleryManifestUrl);
     }
     // Everything below is the Artists tab's own manifest load.
-    if (activeTab !== "artists" || !artistStore) return;
+    if (effectiveTab !== "artists" || !artistStore) return;
     if (!artistStore.manifest && !artistStore.manifestLoading) {
       void artistStore.init();
     }
@@ -622,7 +619,7 @@
     {#each visibleTabs as tab}
       <button
         onclick={() => { activeTab = tab; if (collapsed) ontogglecollapse?.(); }}
-        class="group shrink-0 whitespace-nowrap px-3 py-1.5 text-[11px] font-medium rounded-t-md transition-colors flex items-center gap-1.5 {activeTab === tab && !collapsed
+        class="group shrink-0 whitespace-nowrap px-3 py-1.5 text-[11px] font-medium rounded-t-md transition-colors flex items-center gap-1.5 {effectiveTab === tab && !collapsed
           ? 'bg-neutral-800/80 text-neutral-100 border-b-2 border-indigo-500'
           : 'text-neutral-500 hover:text-neutral-300 hover:bg-neutral-800/40'}"
       >
@@ -693,9 +690,9 @@
   <!-- Tab content -->
   {#if !collapsed}
   <div class="flex-1 min-h-0 min-w-0 overflow-auto [scrollbar-gutter:stable]">
-    {#if activeTab === "loras"}
-      <LoraGallery cardSize={loraCardSize} onCardSizeChange={(s) => { loraCardSize = s; }} />    {:else if activeTab === "checkpoints"}
-      <CheckpointGallery />    {:else if activeTab === "images"}
+    {#if effectiveTab === "loras"}
+      <LoraGallery cardSize={loraCardSize} onCardSizeChange={(s) => { loraCardSize = s; }} />    {:else if effectiveTab === "checkpoints"}
+      <CheckpointGallery />    {:else if effectiveTab === "images"}
       <!-- Storage expiry warning (browser mode) -->
       {#if gallery.hasExpiry}
         <div class="mx-2 mt-1.5 mb-1 px-3 py-2 rounded-lg bg-amber-900/30 border border-amber-700/50 text-amber-300 text-[11px] flex items-center gap-2 shrink-0">
@@ -798,7 +795,7 @@
           {/if}
         </div>
       {/if}
-    {:else if activeTab === "prompts"}
+    {:else if effectiveTab === "prompts"}
       <!-- Prompt History & Favorites -->
       {#if sortedPromptHistory.length === 0}
         <div class="flex items-center justify-center h-full text-neutral-500 text-xs">
@@ -866,7 +863,7 @@
               <div class="px-2.5 pb-2 flex items-center justify-between gap-2 shrink-0">
                 <div class="flex items-center gap-1.5 text-[10px] text-neutral-500">
                   <span>{historyLabel(entry.createdAt)}</span>
-                  <span class="px-1 py-0.5 rounded bg-neutral-800 text-neutral-400">{entry.mode}</span>
+                  <span class="px-1 py-0.5 rounded bg-neutral-800 text-neutral-400">{locale.t(`generation.mode.${entry.mode}`)}</span>
                 </div>
                 <div class="flex items-center gap-1">
                   <button
@@ -891,13 +888,13 @@
           {/if}
         </div>
       {/if}
-    {:else if activeTab === "wildcards"}
+    {:else if effectiveTab === "wildcards"}
       <WildcardsPanel />
-    {:else if activeTab === "characters"}
+    {:else if effectiveTab === "characters"}
       <CharactersPanel />
-    {:else if activeTab === "compare"}
+    {:else if effectiveTab === "compare"}
       <CompareGrid />
-    {:else if activeTab === "notes"}
+    {:else if effectiveTab === "notes"}
       <div class="flex flex-col h-full p-2">
         <textarea
           value={notes.text}
@@ -908,15 +905,15 @@
           class="flex-1 min-h-0 w-full resize-none bg-neutral-800 border border-neutral-700 rounded-lg px-3 py-2 text-xs leading-relaxed text-neutral-100 placeholder-neutral-500 focus:outline-none focus:border-indigo-500 transition-colors"
         ></textarea>
       </div>
-    {:else if activeTab === "styles"}
+    {:else if effectiveTab === "styles"}
       <StyleManager />
-    {:else if activeTab === "style_creator"}
+    {:else if effectiveTab === "style_creator"}
       <StyleCreatorPanel />
-    {:else if activeTab === "schedule"}
+    {:else if effectiveTab === "schedule"}
       <ScheduleBuilder />
-    {:else if activeTab === "timeline"}
+    {:else if effectiveTab === "timeline"}
       <VideoTimelinePanel />
-    {:else if activeTab === "artists"}
+    {:else if effectiveTab === "artists"}
       {#if artistFavourites.count === 0}
         <div class="flex items-center justify-center h-full text-neutral-500 text-xs px-4 text-center">
           <p>{locale.t('bottom_panel.no_favourite_artists')}</p>
@@ -1157,9 +1154,9 @@
           <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
         </button>
         <button
-          class="w-6 h-6 flex items-center justify-center rounded-md text-neutral-300 opacity-50 pointer-events-none"
+          class="w-6 h-6 flex items-center justify-center rounded-md hover:bg-neutral-700/80 text-neutral-300 hover:text-white transition-colors"
           title={locale.t('gallery.send_to_img2img')}
-          disabled
+          onclick={() => onrefine(image)}
         >
           <svg xmlns="http://www.w3.org/2000/svg" class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
         </button>

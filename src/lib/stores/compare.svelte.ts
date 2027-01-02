@@ -60,7 +60,12 @@ class CompareStore {
    * again. Every reader that changes behaviour reads this instead.
    */
   get active(): boolean {
-    return this.enabled && !generation.isNovelAi && !generation.isComfyPartner;
+    return (
+      this.enabled &&
+      (generation.mode === "txt2img" || generation.mode === "img2img") &&
+      !generation.isNovelAi &&
+      !generation.isComfyPartner
+    );
   }
 
   get cellCount(): number {

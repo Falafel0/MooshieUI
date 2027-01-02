@@ -6,12 +6,12 @@ import {
   targetModeForTab,
 } from "../../src/lib/utils/sendToTab.ts";
 
-test("targetModeForTab preserves inpainting and outpainting and maps others to img2img", () => {
+test("targetModeForTab preserves inpainting, outpainting, and image_edit and maps others to img2img", () => {
   assert.equal(targetModeForTab("inpainting"), "inpainting");
   assert.equal(targetModeForTab("outpainting"), "outpainting");
+  assert.equal(targetModeForTab("image_edit"), "image_edit");
   assert.equal(targetModeForTab("txt2img"), "img2img");
   assert.equal(targetModeForTab("img2img"), "img2img");
-  assert.equal(targetModeForTab("image_edit"), "img2img");
   assert.equal(targetModeForTab("video"), "img2img");
 });
 

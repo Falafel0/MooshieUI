@@ -501,32 +501,47 @@ interface ModeToggleState {
   controlnetEnabled: boolean;
   facefixEnabled: boolean;
   smartGuidance: boolean;
+  denoise?: number;
 }
 
 type ModeToggleStates = Record<GenerationMode, ModeToggleState>;
+
+const MODE_DEFAULT_DENOISE: Partial<Record<GenerationMode, number>> = {
+  img2img: 0.7,
+  inpainting: 0.75,
+  outpainting: 1.0,
+};
+
+function isDenoiseMode(mode: GenerationMode): boolean {
+  return mode in MODE_DEFAULT_DENOISE;
+}
 
 function isGenerationMode(value: unknown): value is GenerationMode {
   return typeof value === "string" && GENERATION_MODES.includes(value as GenerationMode);
 }
 
-function defaultModeToggleState(): ModeToggleState {
-  return {
+function defaultModeToggleState(mode?: GenerationMode): ModeToggleState {
+  const state: ModeToggleState = {
     differentialDiffusion: false,
     upscaleEnabled: false,
     controlnetEnabled: false,
     facefixEnabled: false,
     smartGuidance: false,
   };
+  if (mode && isDenoiseMode(mode)) {
+    state.denoise = MODE_DEFAULT_DENOISE[mode];
+  }
+  return state;
 }
 
 function createDefaultModeToggles(): ModeToggleStates {
   return {
-    txt2img: defaultModeToggleState(),
-    img2img: defaultModeToggleState(),
-    inpainting: defaultModeToggleState(),
-    outpainting: defaultModeToggleState(),
-    image_edit: defaultModeToggleState(),
-    video: defaultModeToggleState(),
+    txt2img: defaultModeToggleState("txt2img"),
+    img2img: defaultModeToggleState("img2img"),
+    inpainting: defaultModeToggleState("inpainting"),
+    outpainting: defaultModeToggleState("outpainting"),
+    image_edit: defaultModeToggleState("image_edit"),
+    video: defaultModeToggleState("video"),
   };
 }
 
@@ -613,12 +628,17 @@ function normalizeModeToggles(value: unknown): ModeToggleStates {
     const rawState = rawStates[mode];
     if (!rawState || typeof rawState !== "object") continue;
     const defaults = normalized[mode];
+    const denoise =
+      typeof rawState.denoise === "number" && Number.isFinite(rawState.denoise)
+        ? rawState.denoise
+        : defaults.denoise;
     normalized[mode] = {
       differentialDiffusion: booleanOrDefault(rawState.differentialDiffusion, defaults.differentialDiffusion),
       upscaleEnabled: booleanOrDefault(rawState.upscaleEnabled, defaults.upscaleEnabled),
       controlnetEnabled: booleanOrDefault(rawState.controlnetEnabled, defaults.controlnetEnabled),
       facefixEnabled: booleanOrDefault(rawState.facefixEnabled, defaults.facefixEnabled),
       smartGuidance: booleanOrDefault(rawState.smartGuidance, defaults.smartGuidance),
+      ...(denoise !== undefined ? { denoise } : {}),
     };
   }
 
@@ -1142,19 +1162,40 @@ class GenerationStore {
   editReferenceImages = $state<(string | null)[]>(Array(EDIT_REFERENCE_SLOTS).fill(null));
   /** In-memory preview URLs for Image Edit reference slots (survive mode/section toggles). */
   editReferencePreviews = $state<(string | null)[]>(Array(EDIT_REFERENCE_SLOTS).fill(null));
+  private _editRefPreviewCache = new Map<string, string>();
 
   setEditReference(slot: number, uploadedName: string | null, previewUrl: string | null) {
     if (slot < 0 || slot >= EDIT_REFERENCE_SLOTS) return;
+    const prevName = this.editReferenceImages[slot];
     const prevPreview = this.editReferencePreviews[slot];
-    if (prevPreview && prevPreview !== previewUrl && prevPreview.startsWith("blob:")) {
-      URL.revokeObjectURL(prevPreview);
-    }
-    this.editReferenceImages = this.editReferenceImages.map((v, i) =>
+    const nextImages = this.editReferenceImages.map((v, i) =>
       i === slot ? uploadedName : v,
     );
-    this.editReferencePreviews = this.editReferencePreviews.map((v, i) =>
+    const nextPreviews = this.editReferencePreviews.map((v, i) =>
       i === slot ? previewUrl : v,
     );
+    if (uploadedName && previewUrl) {
+      this._editRefPreviewCache.set(uploadedName, previewUrl);
+    }
+    if (prevName && prevName !== uploadedName && !nextImages.includes(prevName)) {
+      this._editRefPreviewCache.delete(prevName);
+    }
+    this.editReferenceImages = nextImages;
+    this.editReferencePreviews = nextPreviews;
+    if (prevPreview && prevPreview !== previewUrl && prevPreview.startsWith("blob:")) {
+      let stillReferenced = nextPreviews.includes(prevPreview);
+      if (!stillReferenced) {
+        for (const cached of this._editRefPreviewCache.values()) {
+          if (cached === prevPreview) {
+            stillReferenced = true;
+            break;
+          }
+        }
+      }
+      if (!stillReferenced) {
+        URL.revokeObjectURL(prevPreview);
+      }
+    }
   }
 
   clearEditReference(slot: number) {
@@ -1701,7 +1742,7 @@ class GenerationStore {
     }
 
     this._mode = mode;
-    this.applyModeToggleState(this.modeToggles[mode] ?? defaultModeToggleState());
+    this.applyModeToggleState(this.modeToggles[mode] ?? defaultModeToggleState(mode), mode);
     // Leaving the inpaint canvas abandons the painted edit; the paused run
     // itself stays until discarded.
     if (mode !== "inpainting") this.pausedEditArmed = false;
@@ -1734,14 +1775,18 @@ class GenerationStore {
     };
   }
 
-  readModeToggleState(): ModeToggleState {
-    return {
+  readModeToggleState(mode: GenerationMode = this._mode): ModeToggleState {
+    const state: ModeToggleState = {
       differentialDiffusion: this.differentialDiffusion,
       upscaleEnabled: this.upscaleEnabled,
       controlnetEnabled: this.controlnetEnabled,
       facefixEnabled: this.facefixEnabled,
       smartGuidance: this.smartGuidance,
     };
+    if (isDenoiseMode(mode)) {
+      state.denoise = this.denoise;
+    }
+    return state;
   }
 
   modeTogglesWithCurrent(): ModeToggleStates {
@@ -1751,19 +1796,31 @@ class GenerationStore {
     };
   }
 
-  applyModeToggleState(state: ModeToggleState): void {
+  applyModeToggleState(state: ModeToggleState, mode: GenerationMode = this._mode): void {
     this.differentialDiffusion = state.differentialDiffusion;
     this.upscaleEnabled = state.upscaleEnabled;
     this.controlnetEnabled = state.controlnetEnabled;
     this.facefixEnabled = state.facefixEnabled;
     this.smartGuidance = state.smartGuidance;
+    if (isDenoiseMode(mode)) {
+      const next =
+        typeof state.denoise === "number" && Number.isFinite(state.denoise)
+          ? state.denoise
+          : MODE_DEFAULT_DENOISE[mode];
+      if (next !== undefined) this.denoise = next;
+    }
   }
 
   /** Active upscale method for the current backend. NovelAI Enhance is only valid
    *  in NovelAI mode; switching to a local model falls back to algorithmic without
    *  clobbering the saved NovelAI preference. */
   get effectiveUpscaleMethod(): "algorithmic" | "model" | "seedvr2" | "kandinsky_sr" | "novelai_enhance" {
-    return this.upscaleMethod === NOVELAI_ENHANCE_UPSCALE_METHOD && !this.isNovelAi
+    const naiEnhanceAllowed =
+      this.isNovelAi &&
+      this.mode !== "inpainting" &&
+      this.mode !== "image_edit" &&
+      this.mode !== "video";
+    return this.upscaleMethod === NOVELAI_ENHANCE_UPSCALE_METHOD && !naiEnhanceAllowed
       ? "algorithmic"
       : this.upscaleMethod;
   }
@@ -2835,10 +2892,7 @@ class GenerationStore {
     const entry = this.promptHistory.find((item) => item.id === id);
     if (!entry) return;
 
-    // Mode first: crossing the image/video boundary swaps the prompt buckets, so
-    // writing the prompt before the switch would park it in the bucket we are
-    // leaving and then overwrite it with the one we arrive in.
-    this.mode = entry.mode;
+    // Keep the user's active mode instead of switching modes when recalling prompts.
     this.positivePrompt = entry.positivePrompt;
     this.negativePrompt = entry.negativePrompt;
     // The stored prompt already includes any extra-box content (concatenated at
@@ -4104,6 +4158,9 @@ class GenerationStore {
         .map((v: unknown) => (typeof v === "string" && v ? v : null));
       while (slots.length < EDIT_REFERENCE_SLOTS) slots.push(null);
       this.editReferenceImages = slots;
+      this.editReferencePreviews = slots.map((name: string | null) =>
+        name ? (this._editRefPreviewCache.get(name) ?? null) : null,
+      );
     }
     if (saved.editReferenceStrength !== undefined)
       this.editReferenceStrength = saved.editReferenceStrength;
@@ -4392,15 +4449,25 @@ class GenerationStore {
     if (saved.facefixAutoPrompt !== undefined) this.facefixAutoPrompt = saved.facefixAutoPrompt;
     if (saved.modeToggles !== undefined) {
       this.modeToggles = normalizeModeToggles(saved.modeToggles);
+      if (
+        isDenoiseMode(savedMode) &&
+        typeof saved.denoise === "number" &&
+        Number.isFinite(saved.denoise)
+      ) {
+        this.modeToggles = {
+          ...this.modeToggles,
+          [savedMode]: { ...this.modeToggles[savedMode], denoise: saved.denoise },
+        };
+      }
     } else {
       this.modeToggles = {
         ...createDefaultModeToggles(),
-        [savedMode]: this.readModeToggleState(),
+        [savedMode]: this.readModeToggleState(savedMode),
       };
     }
     this._mode = savedMode;
     if (savedMode !== "video") this.lastImageMode = savedMode;
-    this.applyModeToggleState(this.modeToggles[savedMode] ?? defaultModeToggleState());
+    this.applyModeToggleState(this.modeToggles[savedMode] ?? defaultModeToggleState(savedMode), savedMode);
     if (saved.outputBitDepth) this.outputBitDepth = saved.outputBitDepth;
     if (saved.outputFormat === "png" || saved.outputFormat === "jxl" || saved.outputFormat === "webp") this.outputFormat = saved.outputFormat;
     this.metadataMode = "both";
@@ -5000,6 +5067,9 @@ class GenerationStore {
    */
   private novelAiParams(characters: NovelAiCharacter[]): NovelAiParams | null {
     if (!this.isNovelAi) return null;
+    if (this.mode === "image_edit") {
+      throw new Error(locale.t("generation.image_edit.wrong_model"));
+    }
     const action =
       this.mode === "inpainting" || this.mode === "outpainting"
         ? "infill"
@@ -5871,7 +5941,7 @@ class GenerationStore {
       denoise: this.denoise,
       differential_diffusion: this.differentialDiffusion,
       input_image: this.inputImage,
-      mask_image: this.maskImage,
+      mask_image: this.mode === "inpainting" ? this.maskImage : null,
       grow_mask_by: this.growMaskBy,
       outpaint_top: this.outpaintTop,
       outpaint_bottom: this.outpaintBottom,
@@ -5943,7 +6013,8 @@ class GenerationStore {
       is_vpred_model: signalsIndicateVPred(this.modelFamilySignals()),
       output_bit_depth: this.outputBitDepth,
       output_format: this.outputFormat,
-      style_transfer_enabled: this.styleTransferEnabled,
+      style_transfer_enabled:
+        this.isAnima && this.mode === "txt2img" && this.styleTransferEnabled,
       style_reference_image: this.styleReferenceImage,
       style_transfer_low_scale_end: this.styleTransferLowScaleEnd,
       style_transfer_high_scale_start: this.styleTransferHighScaleStart,

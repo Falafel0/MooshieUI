@@ -427,6 +427,25 @@ export async function sendImageToTab(
       rawBytes = await imageUrlToPngBytes(source.url);
     }
 
+    if (targetMode === "image_edit") {
+      const previousTabId = generationTabs.activeId;
+      generationTabs.switchTo(targetTabId);
+      await tick();
+      const ok = await sendImageBytesToImageEdit(rawBytes, fallbackFilename);
+      if (!ok) {
+        if (previousTabId && previousTabId !== targetTabId) {
+          generationTabs.switchTo(previousTabId);
+        }
+        return false;
+      }
+      const label = formatTabTargetLabel(
+        { index: targetIndex + 1, name: info.name, prompt: info.prompt },
+        locale.t("generation.tabs.empty_prompt"),
+      );
+      gallery.showToast(locale.t("generation.tabs.sent_to_tab", { tab: label }), "success");
+      return true;
+    }
+
     const normalized = await normalizeGenerationInputBytes(
       rawBytes,
       fallbackFilename,
@@ -448,6 +467,7 @@ export async function sendImageToTab(
     canvas.setReferenceImage(normalized.previewUrl);
 
     if (targetMode === "img2img") {
+      generation.refineOnly = false;
       if (generation.mode !== "img2img") {
         generation.mode = "img2img";
       }
@@ -592,6 +612,9 @@ export async function sendImageBytesToEditMode(
     canvas.setReferenceImage(normalized.previewUrl);
     generation.mode = mode;
     generation.upscaleEnabled = false;
+    if (mode === "img2img") {
+      generation.refineOnly = false;
+    }
     if (mode === "inpainting") {
       generation.width = normalized.width;
       generation.height = normalized.height;
@@ -638,6 +661,10 @@ export async function sendImageBytesToImageEdit(
   filename: string,
   slot?: number,
 ): Promise<boolean> {
+  if (!generation.supportsImageEditMode) {
+    gallery.showToast(locale.t("generation.image_edit.wrong_model"), "warning");
+    return false;
+  }
   try {
     const normalized = await normalizeGenerationInputBytes(
       bytes,
@@ -684,6 +711,7 @@ export async function sendImageBytesToImageEdit(
     }
 
     generation.saveSettings();
+    window.dispatchEvent(new CustomEvent("mooshie:reveal-image-edit"));
     gallery.showToast(locale.t("gallery.toast.loaded_image_edit"), "success");
     return true;
   } catch (e) {

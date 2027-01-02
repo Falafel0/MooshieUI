@@ -1,4 +1,4 @@
-export type SendToTabMode = "img2img" | "inpainting" | "outpainting";
+export type SendToTabMode = "img2img" | "inpainting" | "outpainting" | "image_edit";
 
 export interface TabTarget {
   id: string;
@@ -11,11 +11,13 @@ export interface TabTarget {
 
 /**
  * Pick the destination generation mode when routing an image to another tab.
- * Inpainting and outpainting tabs keep their image workflow; any other mode
- * (txt2img, img2img, image_edit, video) switches to img2img.
+ * Inpainting, outpainting, and image_edit tabs keep their image workflow; any
+ * other mode (txt2img, img2img, video) switches to img2img.
  */
 export function targetModeForTab(tabMode: string): SendToTabMode {
-  if (tabMode === "inpainting" || tabMode === "outpainting") return tabMode;
+  if (tabMode === "inpainting" || tabMode === "outpainting" || tabMode === "image_edit") {
+    return tabMode;
+  }
   return "img2img";
 }
 

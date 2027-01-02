@@ -1,5 +1,7 @@
 <script lang="ts">
   import { generation } from "../../stores/generation.svelte.js";
+  import { gallery } from "../../stores/gallery.svelte.js";
+  import { canvas } from "../../stores/canvas.svelte.js";
   import { models } from "../../stores/models.svelte.js";
   import { locale } from "../../stores/locale.svelte.js";
   import { uploadImageBytes, readClipboardImageSafe, downloadModel } from "../../utils/api.js";
@@ -23,6 +25,7 @@
   let dropSlot = $state<number | null>(null);
   let pasteSlot = $state<number | null>(null);
   let dropZone = $state<HTMLElement | null>(null);
+  let fileInputs = $state<(HTMLInputElement | null)[]>([]);
 
   const slotCount = $derived(generation.editReferenceSlotCount);
   // Up to three slots are always shown. Beyond that (FLUX 3 Klein's ten), show
@@ -305,6 +308,10 @@
     } catch (e) {
       console.error("Failed to upload reference image:", e);
       generation.clearEditReference(slot);
+      gallery.showToast(
+        `Failed to upload reference image: ${e instanceof Error ? e.message : String(e)}`,
+        "error",
+      );
     } finally {
       uploadingSlot = null;
     }
@@ -316,7 +323,10 @@
       return;
     }
     const bytes = await readClipboardImageSafe();
-    if (!bytes) return;
+    if (!bytes) {
+      gallery.showToast("No image found in clipboard", "error");
+      return;
+    }
     const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
     const file = new File([blob], `reference_${slot + 1}.png`, { type: "image/png" });
     await uploadToSlot(slot, file);
@@ -324,6 +334,22 @@
 
   function clearSlot(slot: number) {
     generation.clearEditReference(slot);
+    generation.saveSettings();
+  }
+
+  function openFilePicker(slot: number) {
+    fileInputs[slot]?.click();
+  }
+
+  function swapSlots(a: number, b: number) {
+    if (a < 0 || b < 0 || a >= slotCount || b >= slotCount || a === b) return;
+    // Reassign arrays directly so setEditReference does not revoke swapped blob URLs.
+    const nextImages = [...generation.editReferenceImages];
+    const nextPreviews = [...generation.editReferencePreviews];
+    [nextImages[a], nextImages[b]] = [nextImages[b], nextImages[a]];
+    [nextPreviews[a], nextPreviews[b]] = [nextPreviews[b], nextPreviews[a]];
+    generation.editReferenceImages = nextImages;
+    generation.editReferencePreviews = nextPreviews;
     generation.saveSettings();
   }
 
@@ -611,26 +637,74 @@
     {#each Array(visibleSlotCount) as _, slot (slot)}
       {@const filename = generation.editReferenceImages[slot]}
       {@const preview = generation.editReferencePreviews[slot]}
+      {@const isEmpty = !preview && !filename}
       <div>
         {#if slotCount > 1}
-          <span class="text-xs text-neutral-400 block mb-1.5">
-            {locale.t("generation.image_edit.reference_image_n", { n: slot + 1 })}{#if slot === 0}<InfoTip text={referenceTip} />{/if}
-          </span>
+          <div class="flex items-center justify-between gap-2 mb-1.5">
+            <span class="text-xs text-neutral-400">
+              {locale.t("generation.image_edit.reference_image_n", { n: slot + 1 })}{#if slot === 0}<InfoTip text={referenceTip} />{/if}
+            </span>
+            {#if !isEmpty}
+              <div class="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  class="px-1 py-0.5 rounded text-[11px] leading-none text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800 disabled:opacity-30 disabled:cursor-default transition-colors"
+                  title="Move up"
+                  aria-label="Move reference image {slot + 1} up"
+                  disabled={slot === 0}
+                  onclick={() => swapSlots(slot, slot - 1)}
+                >↑</button>
+                <button
+                  type="button"
+                  class="px-1 py-0.5 rounded text-[11px] leading-none text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800 disabled:opacity-30 disabled:cursor-default transition-colors"
+                  title="Move down"
+                  aria-label="Move reference image {slot + 1} down"
+                  disabled={slot >= slotCount - 1}
+                  onclick={() => swapSlots(slot, slot + 1)}
+                >↓</button>
+              </div>
+            {/if}
+          </div>
         {:else}
           <span class="text-xs text-neutral-400 block mb-1.5">
             {locale.t("generation.image_edit.reference_image")}<InfoTip text={referenceTip} />
           </span>
         {/if}
+        <input
+          bind:this={fileInputs[slot]}
+          type="file"
+          accept="image/*"
+          multiple={slotCount > 1}
+          class="hidden"
+          onchange={async (e) => {
+            const input = e.currentTarget as HTMLInputElement;
+            const files = Array.from(input.files ?? []);
+            input.value = "";
+            for (let i = 0; i < files.length && slot + i < slotCount; i++) {
+              await uploadToSlot(slot + i, files[i]);
+            }
+          }}
+        />
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
-          role="button"
-          tabindex="0"
+          role={isEmpty ? "button" : undefined}
+          tabindex={isEmpty ? 0 : undefined}
           data-drop-zone={`image-edit-${slot}`}
           use:bindTauriSlotDrop={slot}
-          class="relative rounded-lg border border-dashed bg-neutral-800/40 min-h-[100px] flex flex-col items-center justify-center p-3 transition-colors {dropSlot ===
+          class="relative rounded-lg border border-dashed bg-neutral-800/40 min-h-[100px] flex flex-col items-center justify-center p-3 transition-colors {isEmpty ? 'cursor-pointer' : ''} {dropSlot ===
           slot
             ? 'border-indigo-500 bg-indigo-500/10'
             : 'border-neutral-600 hover:border-neutral-500'}"
+          onclick={() => {
+            if (isEmpty) openFilePicker(slot);
+          }}
+          onkeydown={(e) => {
+            if (!isEmpty || e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openFilePicker(slot);
+            }
+          }}
           onmouseenter={() => (pasteSlot = slot)}
           onmouseleave={() => {
             if (pasteSlot === slot) pasteSlot = null;
@@ -640,49 +714,89 @@
             dropSlot = slot;
           }}
           ondragover={(e) => e.preventDefault()}
-          ondragleave={() => {
+          ondragleave={(e) => {
+            if ((e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) return;
             if (dropSlot === slot) dropSlot = null;
           }}
           ondrop={async (e) => {
             e.preventDefault();
             dropSlot = null;
-            const file = e.dataTransfer?.files?.[0];
-            if (file) await uploadToSlot(slot, file);
+            const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+              f.type.startsWith("image/"),
+            );
+            if (files.length === 0) return;
+            for (let i = 0; i < files.length && slot + i < slotCount; i++) {
+              await uploadToSlot(slot + i, files[i]);
+            }
           }}
         >
-          {#if preview || filename}
+          {#if !isEmpty}
             {#if preview}
               <img src={preview} alt="" class="max-h-32 rounded object-contain mb-2" />
+            {:else if filename}
+              <p class="max-w-full truncate text-[11px] text-neutral-300 mb-2" title={filename}>
+                {filename}
+              </p>
             {:else}
               <p class="text-[11px] text-neutral-500 mb-2">
                 {locale.t("generation.image_edit.reference_set")}
               </p>
             {/if}
-            <button
-              type="button"
-              class="text-xs text-red-400 hover:text-red-300"
-              onclick={() => clearSlot(slot)}
-            >
-              {locale.t("common.remove")}
-            </button>
+            <div class="flex items-center gap-3">
+              <button
+                type="button"
+                class="text-xs text-indigo-400 hover:text-indigo-300"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  openFilePicker(slot);
+                }}
+              >
+                {locale.t("generation.controlnet.replace")}
+              </button>
+              <button
+                type="button"
+                class="text-xs text-red-400 hover:text-red-300"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  clearSlot(slot);
+                }}
+              >
+                {locale.t("common.remove")}
+              </button>
+            </div>
           {:else}
             <p class="text-xs text-neutral-500 text-center">
               {locale.t("generation.image_edit.drop_hint")}
-              <label class="text-indigo-400 hover:text-indigo-300 cursor-pointer ml-1">
+              <span class="text-indigo-400 hover:text-indigo-300 ml-1">
                 {locale.t("generation.image_edit.upload_prompt")}
-                <input
-                  type="file"
-                  accept="image/*"
-                  class="hidden"
-                  onchange={async (e) => {
-                    const input = e.currentTarget as HTMLInputElement;
-                    const file = input.files?.[0];
-                    input.value = "";
-                    if (file) await uploadToSlot(slot, file);
-                  }}
-                />
-              </label>
+              </span>
             </p>
+            <div class="flex flex-wrap items-center justify-center gap-1.5 mt-2">
+              <button
+                type="button"
+                class="rounded border border-neutral-700 bg-neutral-800/80 px-2 py-0.5 text-[11px] text-neutral-300 hover:border-indigo-500 hover:text-neutral-100 transition-colors"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void handlePaste(slot);
+                }}
+              >
+                {locale.t("common.paste")}
+              </button>
+              {#if slot === 0 && generation.inputImage}
+                <button
+                  type="button"
+                  class="rounded border border-neutral-700 bg-neutral-800/80 px-2 py-0.5 text-[11px] text-neutral-300 hover:border-indigo-500 hover:text-neutral-100 transition-colors"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    if (!generation.inputImage) return;
+                    generation.setEditReference(0, generation.inputImage, canvas.referenceImageUrl ?? null);
+                    generation.saveSettings();
+                  }}
+                >
+                  Use img2img image
+                </button>
+              {/if}
+            </div>
           {/if}
           {#if uploadingSlot === slot}
             <div

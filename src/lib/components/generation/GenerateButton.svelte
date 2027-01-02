@@ -109,7 +109,7 @@
 
   // Continuous generation: one click runs the normal single-image path again
   // and again, waiting for each image before starting the next.
-  const repeatActive = $derived(generation.repeatCount !== 1 && generation.mode !== "video");
+  const repeatActive = $derived(!compact && generation.repeatCount !== 1 && generation.mode !== "video");
   let repeatRunning = $state(false);
   let repeatDone = $state(0);
   let repeatTotal = $state(0);
@@ -191,6 +191,25 @@
       await models.refresh();
     }
     await ensureFacefixPythonDependency();
+  }
+
+  function clampAnimaParams(params: GenerationParams): GenerationParams {
+    if (
+      generation.isAnima &&
+      !generation.resolutionLocked &&
+      params.width > 0 &&
+      params.height > 0 &&
+      params.width * params.height < 1024 * 1024
+    ) {
+      const ratio = params.width / params.height;
+      const area = 1024 * 1024;
+      return {
+        ...params,
+        width: Math.round(Math.sqrt(area * ratio) / 8) * 8,
+        height: Math.round(Math.sqrt(area / ratio) / 8) * 8,
+      };
+    }
+    return params;
   }
 
   function finishSubmitRun(runToken: number) {
@@ -334,7 +353,8 @@
     // which builds its params outside the paused run and keeps it on the base
     // pass (a paused run is continued instead, so the chain never runs then).
     const styleTransferWillRun =
-      generation.mode !== "video" &&
+      generation.isAnima &&
+      generation.mode === "txt2img" &&
       !generation.isComfyPartner &&
       generation.styleTransferEnabled &&
       (!generation.pauseResumeActive || (!generation.isPaused && willRunRegionalInpaintChain()));
@@ -645,21 +665,6 @@
         }
       }
 
-      // Anima models produce poor results below 1024, so clamp to a 1024² area
-      // preserving the aspect ratio. Lock resolution means the user chose this
-      // size on purpose, so a locked size is generated as is.
-      if (
-        !isCanvasInpaint &&
-        generation.isAnima &&
-        !generation.resolutionLocked &&
-        (generation.width < 1024 || generation.height < 1024)
-      ) {
-        const ratio = generation.width / generation.height;
-        const area = 1024 * 1024;
-        generation.width = Math.round(Math.sqrt(area * ratio) / 8) * 8;
-        generation.height = Math.round(Math.sqrt(area / ratio) / 8) * 8;
-      }
-
       if (orderedWildcardRunCount > 1) {
         await handleOrderedWildcardGenerate(orderedWildcardRunCount);
         return;
@@ -918,7 +923,7 @@
       } else if (repeatActive) {
         await runRepeat();
       } else {
-        const params = await buildParamsWithActiveRecipes();
+        const params = clampAnimaParams(await buildParamsWithActiveRecipes());
         const sentRegions = params.positive_regions?.length ?? 0;
         if (sentRegions > 0) {
           console.log("[regional] Sending", sentRegions, "region(s) via conditioning");
@@ -998,7 +1003,7 @@
         let outcome: "done" | "failed" | "stopped";
         try {
           // Fresh params each run, so random seeds and wildcards reroll.
-          const params = await buildParamsWithActiveRecipes();
+          const params = clampAnimaParams(await buildParamsWithActiveRecipes());
           const promptId = await submitGeneration(params);
           outcome = await waitForPrompt(promptId, stopped);
         } catch (e) {
@@ -1047,7 +1052,7 @@
       if (orderedRunCancelRequested || runToken !== orderedRunToken) break;
       const choiceIndex = (run.nextIndex + i) % choices.length;
       const fixedPresetChoices = new Map([[run.presetId, choices[choiceIndex]]]);
-      const params = await buildParamsWithActiveRecipes({ fixedPresetChoices });
+      const params = clampAnimaParams(await buildParamsWithActiveRecipes({ fixedPresetChoices }));
       console.log(
         "[generate] ordered_wildcard:",
         `${i + 1}/${count}`,
@@ -1174,17 +1179,7 @@
     for (const { cell, index } of cellOrder) {
       compare.applyToGeneration(cell);
 
-      const params = await buildParamsWithActiveRecipes();
-
-      // Anima models produce poor results below 1024 — clamp to 1024² area
-      // preserving aspect ratio. The single-image path does this on the store;
-      // the grid path builds params per cell, so mirror it here.
-      if (generation.isAnima && (params.width < 1024 || params.height < 1024)) {
-        const ratio = params.width / params.height;
-        const area = 1024 * 1024;
-        params.width = Math.round(Math.sqrt(area * ratio) / 8) * 8;
-        params.height = Math.round(Math.sqrt(area / ratio) / 8) * 8;
-      }
+      const params = clampAnimaParams(await buildParamsWithActiveRecipes());
 
       // Use shared seed for random seeds so the grid is consistent
       if (params.seed === "-1") {
@@ -1260,6 +1255,8 @@
       splitVaeFromModelFile: generation.splitVaeFromModelFile,
       architectureFiles: generation.architectureFiles,
       inputImage: generation.inputImage,
+      supportsImageEditMode: generation.supportsImageEditMode,
+      hasCanvasBaseImage: Boolean(canvas.baseImageUrl || generation.inputImage),
       editReferenceImages: generation.editReferenceImages,
       editReferenceSlotCount: generation.editReferenceSlotCount,
       isCanvasMode: canvas.isCanvasMode,
@@ -1374,6 +1371,8 @@
         return locale.t("generation.blocker.missing_input_image");
       case "missing_novelai_key":
         return locale.t("generation.blocker.missing_novelai_key");
+      case "unsupported_image_edit_model":
+        return locale.t("generation.image_edit.wrong_model");
     }
   }
 
@@ -1565,6 +1564,10 @@
    * is up marks its overlay with it.
    */
   function handleKeydown(e: KeyboardEvent) {
+    if (repeatMenuOpen && e.key === "Escape") {
+      repeatMenuOpen = false;
+      return;
+    }
     if (blockerPopoverOpen && e.key === "Escape") {
       blockerPopoverOpen = false;
       return;
@@ -1652,7 +1655,10 @@
         class="flex h-full w-7 items-center justify-center rounded-l-xl text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-30 disabled:hover:bg-transparent"
         aria-label={locale.t('generation.batch_fewer')}
         disabled={generation.batchSize <= 1}
-        onclick={() => (generation.batchSize = Math.max(1, generation.batchSize - 1))}
+        onclick={() => {
+          generation.batchSize = Math.max(1, generation.batchSize - 1);
+          generation.saveSettings();
+        }}
       >
         <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M5 12h14"/></svg>
       </button>
@@ -1662,7 +1668,10 @@
         class="flex h-full w-7 items-center justify-center rounded-r-xl text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-100 disabled:opacity-30 disabled:hover:bg-transparent"
         aria-label={locale.t('generation.batch_more')}
         disabled={generation.batchSize >= 8}
-        onclick={() => (generation.batchSize = Math.min(8, generation.batchSize + 1))}
+        onclick={() => {
+          generation.batchSize = Math.min(8, generation.batchSize + 1);
+          generation.saveSettings();
+        }}
       >
         <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
       </button>
@@ -1709,6 +1718,12 @@
               max="999"
               disabled={generation.repeatCount === 0}
               value={generation.repeatCount === 0 ? "" : generation.repeatCount}
+              oninput={(e) => {
+                const raw = (e.target as HTMLInputElement).value.trim();
+                if (raw === "") return;
+                const v = Number(raw);
+                if (Number.isFinite(v)) setRepeatCount(v);
+              }}
               onchange={(e) => setRepeatCount(Number((e.target as HTMLInputElement).value))}
               class="w-20 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-right text-xs text-neutral-100 disabled:opacity-40"
             />
@@ -1734,6 +1749,15 @@
               max="3600"
               step="1"
               value={generation.repeatDelaySec}
+              oninput={(e) => {
+                const raw = (e.target as HTMLInputElement).value.trim();
+                if (raw === "") return;
+                const v = Number(raw);
+                if (Number.isFinite(v)) {
+                  generation.repeatDelaySec = Math.max(0, Math.min(3600, v));
+                  generation.saveSettings();
+                }
+              }}
               onchange={(e) => {
                 const v = Number((e.target as HTMLInputElement).value);
                 generation.repeatDelaySec = Number.isFinite(v) ? Math.max(0, Math.min(3600, v)) : 0;
@@ -1768,7 +1792,7 @@
     </div>
   {/if}
 
-  {#if !compact && (progress.isGenerating || repeatRunning)}
+  {#if !compact && (progress.isGenerating || repeatRunning || canvas.inpaintBatchProgress.active)}
     <!-- Stop: click skips the current image, right-click cancels everything. -->
     <button
       onclick={handleCancelCurrent}
@@ -1787,7 +1811,7 @@
     disabled={buttonDisabled}
     title={hasBlockers ? locale.t('generation.blocker.button_tip') : generateButtonTitle}
     aria-expanded={hasBlockers ? blockerPopoverOpen : undefined}
-    class="min-w-0 flex-1 rounded-xl transition-colors {compact ? 'py-3 px-2 truncate font-semibold text-sm' : 'h-11 px-3 font-bold text-[15px]'}
+    class="min-w-0 flex-1 rounded-xl transition-colors truncate whitespace-nowrap {compact ? 'py-3 px-2 font-semibold text-sm' : 'h-11 px-3 font-bold text-[15px]'}
       {!buttonDisabled && !hasBlockers
         ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg shadow-indigo-600/20'
         : hasBlockers && !enhanceRecipes.isApplyingAtGenerate && !stitchingPr
@@ -1807,6 +1831,13 @@
       </span>
     {:else if autoStartPending}
       {locale.t('generation.blocker.starting_comfyui')}
+    {:else if canvas.inpaintBatchProgress.active}
+      <span class="tabular-nums">
+        {locale.t('canvas.result.batch_status', {
+          current: String(canvas.inpaintBatchProgress.current),
+          total: canvas.inpaintBatchProgress.total === null ? "∞" : String(canvas.inpaintBatchProgress.total),
+        })}
+      </span>
     {:else if repeatRunning}
       {locale.t('generation.repeat.running', {
         current: String(Math.min(repeatDone + 1, repeatTotal || Infinity)),
@@ -1821,7 +1852,7 @@
     {:else if orderedWildcardRunCount > 1}
       {locale.t('generation.generate_ordered', { count: orderedWildcardRunCount })}
     {:else}
-      {locale.t('generation.generate')}
+      {locale.t('generation.generate')}{#if compare.active && compare.cellCount > 1}<span class="ml-1.5 rounded-md bg-black/20 px-1.5 py-0.5 align-middle text-[11px] font-semibold tabular-nums">{compare.cellCount}</span>{/if}
     {/if}
     {#if hasBlockers && !autoStartPending}
       <span class="ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500/25 px-1 align-middle text-[10px] font-bold text-amber-200">
@@ -1866,7 +1897,7 @@
   {/if}
 
   {#if compact}
-    {#if progress.isGenerating || repeatRunning}
+    {#if progress.isGenerating || repeatRunning || canvas.inpaintBatchProgress.active}
       <button
         onclick={handleCancelCurrent}
         oncontextmenu={handleCancelAll}
@@ -1973,7 +2004,7 @@
   </div>
 {/if}
 
-{#if generation.isPaused && !generation.isNovelAi && !generation.isComfyPartner}
+{#if generation.resumeAppliesToMode && generation.isPaused && !generation.isNovelAi && !generation.isComfyPartner}
   <div class="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
     <p class="font-medium">
       {locale.t('generation.pause.banner', { step: String(generation.pausedEndStep), total: String(generation.steps) })}

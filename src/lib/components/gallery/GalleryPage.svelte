@@ -33,7 +33,6 @@
   import { lazyThumbnail } from "../../utils/lazyThumbnail.js";
   import {
     sendOutputImageToImageEdit,
-    uploadOutputImageForGenerationInput,
     loadOutputImageForGenerationInput,
     useOutputImageAsControl,
   } from "../../utils/galleryActions.js";
@@ -322,7 +321,7 @@
       const normalized =
         prepared.normalized ??
         (await normalizeGenerationInputBytes(prepared.uploadBytes, prepared.uploadFilename));
-      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi);
+      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
       generation.inputImage = response.name;
       canvas.clearMask();
       canvas.clearStaging();
@@ -330,6 +329,7 @@
       canvas.setReferenceImage(normalized.previewUrl);
       generation.mode = mode;
       generation.upscaleEnabled = false;
+      if (mode === "img2img") generation.refineOnly = false;
       if (mode === "inpainting" && prepared.normalized) {
         generation.width = normalized.width;
         generation.height = normalized.height;
@@ -378,9 +378,14 @@
 
   async function upscaleImage(image: OutputImage) {
     try {
-      generation.inputImage = await uploadOutputImageForGenerationInput(image, "refine_input.png", generation.isNovelAi);
+      const source = await loadOutputImageForGenerationInput(image, "refine_input.png");
+      const normalized = await normalizeGenerationInputBytes(source.bytes, source.filename);
+      const response = await uploadImageBytes(normalized.bytes, normalized.filename, generation.isNovelAi || generation.isComfyPartner);
+      generation.inputImage = response.name;
+      canvas.setReferenceImage(normalized.previewUrl);
       generation.mode = "img2img";
       generation.upscaleEnabled = true;
+      generation.refineOnly = true;
       onSwitchToGenerate?.();
       gallery.showToast(locale.t("gallery.toast.loaded_upscale"), "success");
     } catch (e) {

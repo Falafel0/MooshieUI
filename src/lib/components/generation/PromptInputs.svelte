@@ -292,7 +292,7 @@
     {#if combinedMode && activeTab === "negative"}
       {@render negativeFields()}
     {:else}
-    <div class="mb-1 flex items-center justify-between gap-1">
+    <div class="mb-1 flex flex-wrap items-center justify-between gap-1">
       <div class="flex items-center gap-1">
         <!-- One Enhance button, three conversations, all in the Enhance chat.
              The image one grounds on danbooru tags, which is exactly wrong for
@@ -333,7 +333,7 @@
           <span class="text-[10px] text-neutral-400">{locale.t("prompt_assistant.loading_model")}</span>
         {/if}
       </div>
-      <div class="flex items-center gap-1">
+      <div class="flex flex-wrap items-center gap-1">
         {#if !isVideoMode}
           <button
             type="button"
@@ -347,25 +347,14 @@
           </button>
           <PromptChunkPicker />
         {/if}
-        <!-- NovelAI has no regional conditioning at all, so the button is gone
-             there rather than shown disabled with an "unsupported" toast. -->
-        {#if !isVideoMode && !generation.isNovelAi}
+        <!-- NovelAI and unsupported models have no regional conditioning, so hide the button there. -->
+        {#if !isVideoMode && !generation.isNovelAi && regionalPromptingSupported}
           <button
             type="button"
-            disabled={!regionalPromptingSupported}
-            onclick={() => {
-              if (!regionalPromptingSupported) {
-                gallery.showToast(locale.t("generation.regional.unsupported"), "warning");
-                return;
-              }
-              onOpenRegionalPrompt?.();
-            }}
-            class="rounded-md px-1.5 py-0.5 text-[11px] transition-colors disabled:cursor-not-allowed {regionalPromptingSupported
-              ? generation.regionalPrompts.length > 0
-                ? 'bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25'
-                : 'text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100'
-              : 'text-neutral-600'}"
-            title={!regionalPromptingSupported ? locale.t("generation.regional.unsupported") : undefined}
+            onclick={() => onOpenRegionalPrompt?.()}
+            class="rounded-md px-1.5 py-0.5 text-[11px] transition-colors {generation.regionalPrompts.length > 0
+              ? 'bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25'
+              : 'text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100'}"
           >
             {locale.t("generation.regional.button", { count: String(generation.regionalPrompts.length) })}
           </button>
@@ -398,7 +387,7 @@
         <InfoTip text={locale.t("generation.novelai.advanced.transparent_background_desc")} />
       </label>
     {/if}
-    {#if !isVideoMode && !generation.isNovelAi && hasRegionalPrompting && !regionalPromptingSupported}
+    {#if generation.mode === "txt2img" && !generation.isNovelAi && hasRegionalPrompting && !regionalPromptingSupported}
       <p class="mt-1 text-[10px] text-amber-300">
         {locale.t("generation.regional.unsupported")}
       </p>
@@ -420,9 +409,9 @@
   {/snippet}
 
   {#snippet negativeFields()}
-  <div class="transition-opacity {generation.disablesNegativePrompt ? 'opacity-40 pointer-events-none' : ''}">
+  <div>
     <div class="flex items-center justify-between mb-1">
-      <label class="text-xs text-neutral-400">
+      <label class="text-xs text-neutral-400 {generation.disablesNegativePrompt ? 'opacity-60' : ''}">
         {locale.t('generation.prompts.negative')}<InfoTip text={locale.t('generation.prompts.negative_tip')} />
         {#if generation.disablesNegativePrompt}
           <span class="ml-1 text-[10px] text-amber-400">({locale.t('generation.prompts.negative_disabled_for_model')})</span>
@@ -447,19 +436,21 @@
         </button>
       {/if}
     </div>
-    <PromptTextarea
-      bind:value={generation.negativePrompt}
-      placeholder={locale.t('generation.prompts.negative_placeholder')}
-      rows={3}
-      minHeight="min-h-18"
-      storageKey="mooshieui.promptHeight.negative"
-      tagAssist={!isVideoMode}
-      suggestLoraKeywords={false}
-    />
-    {#if generation.isNovelAi}
-      <NovelAiTokenBar side="negative" />
-    {/if}
-    <ExtraPromptBoxList side="negative" />
+    <div class="transition-opacity {generation.disablesNegativePrompt ? 'opacity-40 pointer-events-none' : ''}">
+      <PromptTextarea
+        bind:value={generation.negativePrompt}
+        placeholder={locale.t('generation.prompts.negative_placeholder')}
+        rows={3}
+        minHeight="min-h-18"
+        storageKey="mooshieui.promptHeight.negative"
+        tagAssist={!isVideoMode}
+        suggestLoraKeywords={false}
+      />
+      {#if generation.isNovelAi}
+        <NovelAiTokenBar side="negative" />
+      {/if}
+      <ExtraPromptBoxList side="negative" />
+    </div>
   </div>
   {/snippet}
 

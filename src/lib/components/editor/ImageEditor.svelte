@@ -343,10 +343,12 @@
   let cropRatio = $state<number | null>(null);
 
   let sizeOpen = $state(false);
+  let sizePopoverWrap = $state<HTMLDivElement | null>(null);
   let sizeW = $state(0);
   let sizeH = $state(0);
   let sizeLocked = $state(true);
   let sendOpen = $state(false);
+  let sendPopoverWrap = $state<HTMLDivElement | null>(null);
 
   // SAM3 Magic Select state
   let sam3Points = $state<{ x: number; y: number; positive: boolean }[]>([]);
@@ -624,7 +626,7 @@
             : null;
           adjustments = normalizeAdjustments(rec.meta.adjustments);
           const firstEditable = restoredLayers.find((l) => !l.isGuide) ?? restoredLayers[0];
-          const restoredActiveId = restoredLayers.some((l) => l.id === rec.meta.activeId)
+          const restoredActiveId = restoredLayers.some((l) => l.id === rec.meta.activeId && !l.isGuide)
             ? rec.meta.activeId
             : firstEditable.id;
           textDraft.size = Math.min(
@@ -947,9 +949,13 @@
     return out;
   }
 
+  function warnGuideLayer() {
+    gallery.showToast(`${locale.t("editor.layer.guide")} is read-only`, "info");
+  }
+
   function selectLayer(id: number, editMask = false) {
     const layer = layers.find((l) => l.id === id);
-    if (!layer) return;
+    if (!layer || layer.isGuide) return;
     maskEdit = editMask && !!layer.mask && !(maskEdit && activeId === id);
     activeId = id;
     if (layer.text) {
@@ -966,6 +972,10 @@
   /** A new mask shows the selection, or the whole layer when nothing is selected. */
   function addMask() {
     if (busy || !activeLayer || activeLayer.mask) return;
+    if (activeLayer.isGuide) {
+      warnGuideLayer();
+      return;
+    }
     const mask = makeCanvas(docW, docH);
     const ctx = mask.getContext("2d")!;
     if (selection?.kind === "mask") {
@@ -998,6 +1008,10 @@
   function duplicateLayer() {
     const layer = activeLayer;
     if (busy || !layer || layers.length >= MAX_LAYERS) return;
+    if (layer.isGuide) {
+      warnGuideLayer();
+      return;
+    }
     const canvas = makeCanvas(docW, docH);
     const ctx = canvas.getContext("2d")!;
     if (selection?.kind === "mask") {
@@ -1027,6 +1041,10 @@
    */
   function liftSelectionToLayer(cut: boolean, switchToMove: boolean): boolean {
     if (busy || !activeLayer || !activeLayer.visible || !selection || onMask || layers.length >= MAX_LAYERS) {
+      return false;
+    }
+    if (activeLayer.isGuide) {
+      warnGuideLayer();
       return false;
     }
     const lifted = makeCanvas(docW, docH);
@@ -1103,20 +1121,34 @@
     commit(next, null, lower.id);
   }
 
-  function deleteLayer() {
+  function deleteLayerById(id: number) {
+    const target = layers.find((l) => l.id === id);
     if (
       busy ||
-      !activeLayer ||
-      (activeLayer.isGuide
+      !target ||
+      (target.isGuide
         ? layers.length <= 1
         : layers.filter((l) => !l.isGuide).length <= 1)
     ) {
       return;
     }
-    const index = layers.findIndex((l) => l.id === activeId);
-    const next = layers.filter((l) => l.id !== activeId);
-    maskEdit = false;
-    commit(next, null, next[Math.max(0, index - 1)].id);
+    const index = layers.findIndex((l) => l.id === id);
+    const next = layers.filter((l) => l.id !== id);
+    if (id === activeId) {
+      maskEdit = false;
+      const fallback =
+        next.find((l, i) => i >= Math.max(0, index - 1) && !l.isGuide) ??
+        next.find((l) => !l.isGuide) ??
+        next[Math.max(0, index - 1)];
+      commit(next, null, fallback.id);
+    } else {
+      commit(next, null, activeId);
+    }
+  }
+
+  function deleteLayer() {
+    if (!activeLayer) return;
+    deleteLayerById(activeLayer.id);
   }
 
   function moveLayer(direction: 1 | -1) {
@@ -1133,17 +1165,27 @@
     commit(layers.map((l) => (l.id === id ? { ...l, visible: !l.visible } : l)));
   }
 
-  /** Live while the slider moves; `commitLayerOpacity` records the result. */
-  function previewLayerOpacity(value: number) {
-    layers = layers.map((l) => (l.id === activeId ? { ...l, opacity: value } : l));
+  /** Live while the slider moves; `commitLayerOpacityFor` records the result. */
+  function previewLayerOpacityFor(id: number, value: number) {
+    layers = layers.map((l) => (l.id === id ? { ...l, opacity: value } : l));
     docVersion++;
   }
 
-  function commitLayerOpacity() {
+  function commitLayerOpacityFor(id: number) {
     const current = history[historyIndex];
-    const before = current.layers.find((l) => l.id === activeId)?.opacity;
-    if (before === activeLayer?.opacity) return;
+    const before = current.layers.find((l) => l.id === id)?.opacity;
+    const after = layers.find((l) => l.id === id)?.opacity;
+    if (before === after) return;
     commit(layers);
+  }
+
+  /** Live while the slider moves; `commitLayerOpacity` records the result. */
+  function previewLayerOpacity(value: number) {
+    previewLayerOpacityFor(activeId, value);
+  }
+
+  function commitLayerOpacity() {
+    commitLayerOpacityFor(activeId);
   }
 
   // ------------------------------------------------------------- selection
@@ -1201,6 +1243,10 @@
   function fillSelection() {
     const layer = activeLayer;
     if (busy || !layer || !layer.visible) return;
+    if (layer.isGuide) {
+      warnGuideLayer();
+      return;
+    }
     const canvas = copyCanvas(onMask && layer.mask ? layer.mask : layer.canvas);
     const ctx = canvas.getContext("2d")!;
     if (selection?.kind === "mask") {
@@ -1236,6 +1282,10 @@
   function clearSelection() {
     const layer = activeLayer;
     if (busy || !layer || !layer.visible || !selection) return;
+    if (layer.isGuide) {
+      warnGuideLayer();
+      return;
+    }
     const canvas = copyCanvas(onMask && layer.mask ? layer.mask : layer.canvas);
     const ctx = canvas.getContext("2d")!;
     if (selection.kind === "mask") {
@@ -1426,6 +1476,10 @@
   function beginStroke(kind: PaintTool, x: number, y: number): boolean {
     const layer = activeLayer;
     if (!layer || !layer.visible) return false;
+    if (layer.isGuide) {
+      warnGuideLayer();
+      return false;
+    }
     const mask = onMask ? layer.mask : null;
     if (mask && kind === "clone") return false;
     const base = mask ?? layer.canvas;
@@ -1638,7 +1692,7 @@
     xform = null;
     docVersion++;
     const layer = move ? layers.find((l) => l.id === move.id) : null;
-    if (!move || !layer) return;
+    if (!move || !layer || layer.isGuide) return;
     const { from, to } = move;
     if (from.x === to.x && from.y === to.y && from.w === to.w && from.h === to.h) return;
     const moved = movedLayer(layer, from, to);
@@ -1657,6 +1711,10 @@
   /** Arrow keys. A quick run of taps is one undo step, not one each. */
   function nudge(dx: number, dy: number) {
     if (busy || stroke || drag) return;
+    if (activeLayer?.isGuide) {
+      warnGuideLayer();
+      return;
+    }
     if (tool === "move" && selection && !onMask && layers.length < MAX_LAYERS) {
       if (!liftSelectionToLayer(true, false)) return;
       const lifted = activeLayer;
@@ -2264,7 +2322,7 @@
 
   /** Active layer box, narrowed to the current selection when Move can lift it. */
   function moveBox(): Rect | null {
-    if (!activeLayer?.visible) return null;
+    if (!activeLayer?.visible || activeLayer.isGuide) return null;
     const bounds = layerBounds(activeLayer);
     if (!bounds) return null;
     if (tool === "move" && selection && !onMask && layers.length < MAX_LAYERS) {
@@ -2374,6 +2432,10 @@
         }
         selectLayer(hit.id);
       }
+      if (tool === "move" && activeLayer?.isGuide) {
+        warnGuideLayer();
+        return;
+      }
       if (tool === "move" && selection && !onMask && layers.length < MAX_LAYERS) {
         const handle = hitMove(sx, sy);
         if (!liftSelectionToLayer(true, false)) return;
@@ -2383,6 +2445,10 @@
         drag = { kind: "move", handle, x: e.clientX, y: e.clientY, from, fromCut: true };
       } else {
         const layer = layers.find((l) => l.id === activeId);
+        if (layer?.isGuide) {
+          warnGuideLayer();
+          return;
+        }
         const from = layer?.visible ? layerBounds(layer) : null;
         if (!from) return;
         drag = { kind: "move", handle: tool === "move" ? hitMove(sx, sy) : "move", x: e.clientX, y: e.clientY, from, fromCut: false };
@@ -2577,6 +2643,8 @@
       url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
       // PNG blobs pass through saveBlobAs byte for byte, metadata included.
       await gallery.saveBlobAs(url, outputName());
+      savedIndex = historyIndex;
+      discardDraft();
     } catch (e) {
       console.error("Image editor: failed to save file:", e);
       error = locale.t("editor.save_failed");
@@ -2588,8 +2656,12 @@
 
   function requestClose() {
     if (saving) return;
-    if (dirty && !confirmClose) {
-      confirmClose = true;
+    if (dirty) {
+      if (!confirmClose) {
+        confirmClose = true;
+        return;
+      }
+      discardAndClose();
       return;
     }
     imageEditor.close();
@@ -2782,6 +2854,13 @@
       } else if (key === "enter" && sizeOpen) {
         e.preventDefault();
         applySize();
+      } else if (
+        key === "enter" &&
+        e.target instanceof HTMLElement &&
+        e.target.hasAttribute("data-sam3-prompt")
+      ) {
+        e.preventDefault();
+        void runSam3();
       } else if (key === "enter" && e.target instanceof HTMLInputElement) {
         // Leaving the field records the text or size as one undo step.
         e.target.blur();
@@ -2894,6 +2973,21 @@
     };
   });
 
+  $effect(() => {
+    if (!sizeOpen && !sendOpen) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (sizeOpen && sizePopoverWrap && !sizePopoverWrap.contains(target)) {
+        sizeOpen = false;
+      }
+      if (sendOpen && sendPopoverWrap && !sendPopoverWrap.contains(target)) {
+        sendOpen = false;
+      }
+    };
+    window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    return () => window.removeEventListener("pointerdown", onOutsidePointerDown, true);
+  });
+
   onMount(() => {
     let unlistenDl: (() => void) | null = null;
     void ipcListen("download:progress", (event: any) => {
@@ -2970,24 +3064,26 @@
       <button type="button" class={barButton} title={locale.t("editor.rotate_right")} aria-label={locale.t("editor.rotate_right")} disabled={busy} onclick={() => rotate(90)}><RotateCw size={16} /></button>
       <button type="button" class={barButton} title={locale.t("editor.flip_h")} aria-label={locale.t("editor.flip_h")} disabled={busy} onclick={() => flip("h")}><FlipH size={16} /></button>
       <button type="button" class={barButton} title={locale.t("editor.flip_v")} aria-label={locale.t("editor.flip_v")} disabled={busy} onclick={() => flip("v")}><FlipV size={16} /></button>
-      <button type="button" class="{barButton} {sizeOpen ? 'bg-neutral-800 text-neutral-100' : ''}" title={locale.t("editor.image_size")} aria-label={locale.t("editor.image_size")} aria-expanded={sizeOpen} disabled={busy} onclick={() => (sizeOpen ? (sizeOpen = false) : openSize())}><Scaling size={16} /></button>
+      <div class="relative" bind:this={sizePopoverWrap}>
+        <button type="button" class="{barButton} {sizeOpen ? 'bg-neutral-800 text-neutral-100' : ''}" title={locale.t("editor.image_size")} aria-label={locale.t("editor.image_size")} aria-expanded={sizeOpen} disabled={busy} onclick={() => (sizeOpen ? (sizeOpen = false) : openSize())}><Scaling size={16} /></button>
 
-      {#if sizeOpen}
-        <div class="absolute top-full left-56 z-10 mt-1 flex items-end gap-2 p-3 rounded-lg bg-neutral-900 border border-neutral-700 shadow-xl">
-          <label class="flex flex-col gap-1 text-[11px] text-neutral-400">
-            {locale.t("editor.width")}
-            <input type="number" min="1" max={MAX_DIMENSION} class="w-20 px-2 py-1 rounded bg-neutral-800 border border-neutral-700 text-sm text-neutral-100 select-text" bind:value={sizeW} oninput={() => onSizeInput("w")} />
-          </label>
-          <button type="button" class="{barButton} {sizeLocked ? 'text-indigo-300' : ''}" title={locale.t("editor.lock_ratio")} aria-label={locale.t("editor.lock_ratio")} aria-pressed={sizeLocked} onclick={() => { sizeLocked = !sizeLocked; if (sizeLocked) onSizeInput("w"); }}>
-            {#if sizeLocked}<LinkIcon size={14} />{:else}<Unlink size={14} />{/if}
-          </button>
-          <label class="flex flex-col gap-1 text-[11px] text-neutral-400">
-            {locale.t("editor.height")}
-            <input type="number" min="1" max={MAX_DIMENSION} class="w-20 px-2 py-1 rounded bg-neutral-800 border border-neutral-700 text-sm text-neutral-100 select-text" bind:value={sizeH} oninput={() => onSizeInput("h")} />
-          </label>
-          <button type="button" class="h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium" onclick={applySize}>{locale.t("common.apply")}</button>
-        </div>
-      {/if}
+        {#if sizeOpen}
+          <div class="absolute top-full left-0 z-20 mt-1 flex items-end gap-2 p-3 rounded-lg bg-neutral-900 border border-neutral-700 shadow-xl">
+            <label class="flex flex-col gap-1 text-[11px] text-neutral-400">
+              {locale.t("editor.width")}
+              <input type="number" min="1" max={MAX_DIMENSION} class="w-20 px-2 py-1 rounded bg-neutral-800 border border-neutral-700 text-sm text-neutral-100 select-text" bind:value={sizeW} oninput={() => onSizeInput("w")} />
+            </label>
+            <button type="button" class="{barButton} {sizeLocked ? 'text-indigo-300' : ''}" title={locale.t("editor.lock_ratio")} aria-label={locale.t("editor.lock_ratio")} aria-pressed={sizeLocked} onclick={() => { sizeLocked = !sizeLocked; if (sizeLocked) onSizeInput("w"); }}>
+              {#if sizeLocked}<LinkIcon size={14} />{:else}<Unlink size={14} />{/if}
+            </button>
+            <label class="flex flex-col gap-1 text-[11px] text-neutral-400">
+              {locale.t("editor.height")}
+              <input type="number" min="1" max={MAX_DIMENSION} class="w-20 px-2 py-1 rounded bg-neutral-800 border border-neutral-700 text-sm text-neutral-100 select-text" bind:value={sizeH} oninput={() => onSizeInput("h")} />
+            </label>
+            <button type="button" class="h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium" onclick={applySize}>{locale.t("common.apply")}</button>
+          </div>
+        {/if}
+      </div>
 
       <span class="w-px h-5 mx-1 bg-neutral-700"></span>
       <button
@@ -3047,7 +3143,7 @@
             <span>{locale.t("editor.apply_controlnet")}</span>
           </button>
         {/if}
-        <div class="relative">
+        <div class="relative" bind:this={sendPopoverWrap}>
           <button
             type="button"
             class="flex items-center gap-1.5 h-8 px-2.5 rounded-md bg-neutral-800 hover:bg-neutral-700 text-neutral-100 text-xs font-medium transition-colors disabled:opacity-40"
@@ -3222,21 +3318,21 @@
         <button type="button" class={optionButton} disabled={busy} onclick={invertSelection}>{locale.t("editor.select.invert")}</button>
         <span class="w-px h-5 mx-1 bg-neutral-700"></span>
         <input type="color" class="w-7 h-7 p-0 rounded border border-neutral-700 bg-transparent cursor-pointer" title={locale.t("editor.brush.color")} aria-label={locale.t("editor.brush.color")} bind:value={color} />
-        <button type="button" class={optionButton} disabled={busy || !activeLayer?.visible} onclick={fillSelection}>{locale.t("editor.select.fill")}</button>
-        <button type="button" class={optionButton} disabled={busy || !selection || !activeLayer?.visible} onclick={clearSelection}>{locale.t("editor.select.clear")}</button>
+        <button type="button" class={optionButton} disabled={busy || !activeLayer?.visible || activeLayer.isGuide} onclick={fillSelection}>{locale.t("editor.select.fill")}</button>
+        <button type="button" class={optionButton} disabled={busy || !selection || !activeLayer?.visible || activeLayer.isGuide} onclick={clearSelection}>{locale.t("editor.select.clear")}</button>
         <span class="w-px h-5 mx-1 bg-neutral-700"></span>
         <button
           type="button"
           class={optionButton}
           title={locale.t("editor.select.transform_tip")}
-          disabled={busy || !selection || !activeLayer?.visible || onMask || layers.length >= MAX_LAYERS}
+          disabled={busy || !selection || !activeLayer?.visible || activeLayer.isGuide || onMask || layers.length >= MAX_LAYERS}
           onclick={() => liftSelectionToLayer(true, true)}
         >{locale.t("editor.select.transform")}</button>
         <button
           type="button"
           class={optionButton}
           title={locale.t("editor.select.copy_layer_tip")}
-          disabled={busy || !selection || !activeLayer?.visible || onMask || layers.length >= MAX_LAYERS}
+          disabled={busy || !selection || !activeLayer?.visible || activeLayer.isGuide || onMask || layers.length >= MAX_LAYERS}
           onclick={() => liftSelectionToLayer(false, true)}
         >{locale.t("editor.select.copy_layer")}</button>
       {:else if tool === "sam3"}
@@ -3261,6 +3357,7 @@
         {:else}
           <input
             type="text"
+            data-sam3-prompt
             bind:value={sam3Prompt}
             onkeydown={(e) => {
               if (e.key === "Enter" && sam3CanDetect) {
@@ -3303,13 +3400,13 @@
           <button
             type="button"
             class={optionButton}
-            disabled={busy || !selection || !activeLayer || !!activeLayer.mask}
+            disabled={busy || !selection || !activeLayer || activeLayer.isGuide || !!activeLayer.mask}
             onclick={addMask}
           >{locale.t("editor.sam3.add_layer_mask")}</button>
           <button
             type="button"
             class={optionButton}
-            disabled={busy || !selection || !activeLayer?.visible || onMask || layers.length >= MAX_LAYERS}
+            disabled={busy || !selection || !activeLayer?.visible || activeLayer.isGuide || onMask || layers.length >= MAX_LAYERS}
             onclick={() => liftSelectionToLayer(false, true)}
           >{locale.t("editor.select.copy_layer")}</button>
           <button
@@ -3467,8 +3564,8 @@
           <div class="flex items-center h-9 pl-3 pr-1 border-b border-neutral-800">
             <span class="flex-1 min-w-0 truncate text-xs font-semibold uppercase tracking-wide text-neutral-400">{locale.t("editor.layers")}</span>
             <button type="button" class={smallButton} title={locale.t("editor.layer.new")} aria-label={locale.t("editor.layer.new")} disabled={busy || layers.length >= MAX_LAYERS} onclick={addLayer}><Plus size={14} /></button>
-            <button type="button" class={smallButton} title={locale.t("editor.layer.duplicate")} aria-label={locale.t("editor.layer.duplicate")} disabled={busy || layers.length >= MAX_LAYERS} onclick={duplicateLayer}><Copy size={14} /></button>
-            <button type="button" class={smallButton} title={locale.t("editor.mask.add")} aria-label={locale.t("editor.mask.add")} disabled={busy || !activeLayer || !!activeLayer.mask} onclick={addMask}><VenetianMask size={14} /></button>
+            <button type="button" class={smallButton} title={locale.t("editor.layer.duplicate")} aria-label={locale.t("editor.layer.duplicate")} disabled={busy || !activeLayer || activeLayer.isGuide || layers.length >= MAX_LAYERS} onclick={duplicateLayer}><Copy size={14} /></button>
+            <button type="button" class={smallButton} title={locale.t("editor.mask.add")} aria-label={locale.t("editor.mask.add")} disabled={busy || !activeLayer || activeLayer.isGuide || !!activeLayer.mask} onclick={addMask}><VenetianMask size={14} /></button>
             <button type="button" class={smallButton} title={locale.t("editor.layer.merge")} aria-label={locale.t("editor.layer.merge")} disabled={busy || !canMergeDown} onclick={mergeDown}><MergeDown size={14} /></button>
             <button type="button" class={smallButton} title={locale.t("editor.layer.up")} aria-label={locale.t("editor.layer.up")} disabled={busy || activeIndex < 0 || activeIndex >= layers.length - 1} onclick={() => moveLayer(1)}><ArrowUp size={14} /></button>
             <button type="button" class={smallButton} title={locale.t("editor.layer.down")} aria-label={locale.t("editor.layer.down")} disabled={busy || activeIndex <= 0} onclick={() => moveLayer(-1)}><ArrowDown size={14} /></button>
@@ -3514,29 +3611,57 @@
           {/if}
           <div class="flex-1 min-h-0 overflow-y-auto">
             {#each [...layers].reverse() as layer (layer.id)}
-              <div class="flex items-center h-8 text-xs {layer.id === activeId ? 'bg-indigo-600/25 text-neutral-100' : 'text-neutral-300 hover:bg-neutral-800/60'}">
-                <button type="button" class="flex items-center justify-center w-8 h-8 shrink-0 {layer.visible ? 'text-neutral-300' : 'text-neutral-600'} hover:text-white" title={locale.t("editor.layer.visibility")} aria-label="{locale.t('editor.layer.visibility')}: {layer.name}" aria-pressed={layer.visible} disabled={busy} onclick={() => toggleLayer(layer.id)}>
-                  {#if layer.visible}<Eye size={14} />{:else}<EyeOff size={14} />{/if}
-                </button>
-                <button type="button" class="flex items-center gap-1.5 flex-1 min-w-0 h-8 pr-2 text-left" aria-pressed={layer.id === activeId} onclick={() => selectLayer(layer.id)}>
-                  {#if layer.text}<Type size={12} class="shrink-0 text-neutral-400" />{/if}
-                  <span class="truncate">{layer.name}</span>
-                  {#if layer.isGuide}
-                    <span class="ml-auto shrink-0 text-[10px] text-neutral-500">{locale.t("editor.layer.guide_tag")}</span>
+              {#if layer.isGuide}
+                <div class="flex flex-col px-2 py-1.5 bg-neutral-900/50 border-b border-neutral-800/70 text-xs text-neutral-300">
+                  <div class="flex items-center h-6">
+                    <button type="button" class="flex items-center justify-center w-6 h-6 -ml-1 mr-1 shrink-0 {layer.visible ? 'text-neutral-300' : 'text-neutral-600'} hover:text-white" title={locale.t("editor.layer.visibility")} aria-label="{locale.t('editor.layer.visibility')}: {layer.name}" aria-pressed={layer.visible} disabled={busy} onclick={() => toggleLayer(layer.id)}>
+                      {#if layer.visible}<Eye size={14} />{:else}<EyeOff size={14} />{/if}
+                    </button>
+                    <span class="truncate flex-1 min-w-0">{layer.name}</span>
+                    <span class="ml-1 shrink-0 text-[10px] text-neutral-500">{locale.t("editor.layer.guide_tag")}</span>
+                    <button type="button" class="ml-1 flex items-center justify-center w-5 h-5 shrink-0 text-neutral-500 hover:text-red-400 disabled:opacity-30" title={locale.t("editor.layer.delete")} aria-label="{locale.t('editor.layer.delete')}: {layer.name}" disabled={busy || layers.length <= 1} onclick={() => deleteLayerById(layer.id)}>
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                  <div class="flex items-center gap-2 pl-6 pr-1 pt-0.5">
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      class="flex-1 min-w-0 accent-indigo-500"
+                      title={locale.t("editor.brush.opacity")}
+                      aria-label="{layer.name} {locale.t('editor.brush.opacity')}"
+                      disabled={busy}
+                      value={layer.opacity}
+                      oninput={(e) => previewLayerOpacityFor(layer.id, Number(e.currentTarget.value))}
+                      onchange={() => commitLayerOpacityFor(layer.id)}
+                    />
+                    <span class="w-7 text-right tabular-nums text-[11px] text-neutral-400">{layer.opacity}</span>
+                  </div>
+                </div>
+              {:else}
+                <div class="flex items-center h-8 text-xs {layer.id === activeId ? 'bg-indigo-600/25 text-neutral-100' : 'text-neutral-300 hover:bg-neutral-800/60'}">
+                  <button type="button" class="flex items-center justify-center w-8 h-8 shrink-0 {layer.visible ? 'text-neutral-300' : 'text-neutral-600'} hover:text-white" title={locale.t("editor.layer.visibility")} aria-label="{locale.t('editor.layer.visibility')}: {layer.name}" aria-pressed={layer.visible} disabled={busy} onclick={() => toggleLayer(layer.id)}>
+                    {#if layer.visible}<Eye size={14} />{:else}<EyeOff size={14} />{/if}
+                  </button>
+                  <button type="button" class="flex items-center gap-1.5 flex-1 min-w-0 h-8 pr-2 text-left" aria-pressed={layer.id === activeId} onclick={() => selectLayer(layer.id)}>
+                    {#if layer.text}<Type size={12} class="shrink-0 text-neutral-400" />{/if}
+                    <span class="truncate">{layer.name}</span>
+                  </button>
+                  {#if layer.mask}
+                    <button
+                      type="button"
+                      class="flex items-center justify-center w-6 h-6 mr-1 shrink-0 rounded border {layer.id === activeId && onMask ? 'border-indigo-400 bg-indigo-600 text-white' : 'border-neutral-600 text-neutral-300 hover:text-white'} {layer.maskOn ? '' : 'opacity-40'}"
+                      title={locale.t("editor.mask.paint")}
+                      aria-label="{locale.t('editor.mask')}: {layer.name}"
+                      aria-pressed={layer.id === activeId && onMask}
+                      disabled={busy}
+                      onclick={() => selectLayer(layer.id, true)}
+                    ><VenetianMask size={12} /></button>
                   {/if}
-                </button>
-                {#if layer.mask}
-                  <button
-                    type="button"
-                    class="flex items-center justify-center w-6 h-6 mr-1 shrink-0 rounded border {layer.id === activeId && onMask ? 'border-indigo-400 bg-indigo-600 text-white' : 'border-neutral-600 text-neutral-300 hover:text-white'} {layer.maskOn ? '' : 'opacity-40'}"
-                    title={locale.t("editor.mask.paint")}
-                    aria-label="{locale.t('editor.mask')}: {layer.name}"
-                    aria-pressed={layer.id === activeId && onMask}
-                    disabled={busy}
-                    onclick={() => selectLayer(layer.id, true)}
-                  ><VenetianMask size={12} /></button>
-                {/if}
-              </div>
+                </div>
+              {/if}
             {/each}
           </div>
         </div>

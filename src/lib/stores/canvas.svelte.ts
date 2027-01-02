@@ -1,13 +1,15 @@
 import { sam3SegmentImage, uploadImageBytes } from "../utils/api.js";
 import type { InpaintAreaMode } from "../utils/inpaintCrop.js";
-import { decodeSam3MaskToAlphaCanvas } from "../utils/sam3.js";
+import { decodeSam3MaskToAlphaCanvas, hasSam3Checkpoint } from "../utils/sam3.js";
 import {
   clearCanvasRecovery,
   peekCanvasRecoverySummary,
   type CanvasRecoverySummary,
 } from "../utils/workspaceRecovery.js";
+import { canvasHistory } from "./canvasHistory.svelte.js";
 import { generation } from "./generation.svelte.js";
 import { locale } from "./locale.svelte.js";
+import { models } from "./models.svelte.js";
 
 export type ToolType =
   | "brush"
@@ -302,6 +304,9 @@ class CanvasStore {
   pendingLayerHydrations = $state<LayerHydrationRequest[]>([]);
   pendingLayerDuplicates = $state<LayerDuplicateRequest[]>([]);
   pendingLayerMerges = $state<LayerMergeRequest[]>([]);
+  fitRequestCount = $state(0);
+  private _cachedLayerCanvases = new Map<string, HTMLCanvasElement>();
+  private _thumbRefresher: ((layerId: string) => void) | null = null;
   private ownedBlobUrls = new Set<string>();
 
   // Canvas document dimensions
@@ -393,6 +398,45 @@ class CanvasStore {
 
   getStageRef(): any {
     return this._stageRef;
+  }
+
+  setThumbRefresher(cb: ((layerId: string) => void) | null) {
+    this._thumbRefresher = cb;
+  }
+
+  cacheLayerCanvas(id: string, c: HTMLCanvasElement) {
+    const prev = this._cachedLayerCanvases.get(id);
+    if (prev && prev !== c) {
+      prev.width = 0;
+      prev.height = 0;
+    }
+    this._cachedLayerCanvases.set(id, c);
+  }
+
+  consumeCachedLayerCanvases(): Map<string, HTMLCanvasElement> {
+    const out = new Map(this._cachedLayerCanvases);
+    this._cachedLayerCanvases.clear();
+    return out;
+  }
+
+  deleteCachedLayerCanvas(id: string) {
+    const prev = this._cachedLayerCanvases.get(id);
+    if (!prev) return;
+    prev.width = 0;
+    prev.height = 0;
+    this._cachedLayerCanvases.delete(id);
+  }
+
+  clearCachedLayerCanvases() {
+    for (const c of this._cachedLayerCanvases.values()) {
+      c.width = 0;
+      c.height = 0;
+    }
+    this._cachedLayerCanvases.clear();
+  }
+
+  get sam3Installed(): boolean {
+    return hasSam3Checkpoint(models.checkpoints);
   }
 
   private trackOwnedUrl(url: string | null | undefined) {
@@ -718,6 +762,7 @@ class CanvasStore {
       }
       const base = this.baseLayer;
       if (base) {
+        this.deleteCachedLayerCanvas(base.id);
         this.updateRasterSettings(base.id, {
           imageUrl: null,
           uploadedInputName: null,
@@ -1022,12 +1067,40 @@ class CanvasStore {
       this.preparedInpaintOwned = target.owned;
       this.setBaseLayerImage({
         previewUrl: target.fullPreviewUrl,
-        uploadedInputName: target.fullUploadedName ?? generation.inputImage,
+        uploadedInputName: target.fullUploadedName ?? null,
         width: target.width,
         height: target.height,
         preserveLayers: true,
         markAsOriginal: false,
       });
+
+      if (!target.fullUploadedName && target.fullPreviewUrl) {
+        const targetUrl = target.fullPreviewUrl;
+        const isPartner = generation.isNovelAi || generation.isComfyPartner;
+        void (async () => {
+          try {
+            const resp = await fetch(targetUrl);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const buf = await resp.arrayBuffer();
+            const uploaded = await uploadImageBytes(
+              new Uint8Array(buf),
+              "inpaint_base.png",
+              isPartner,
+            );
+            const currentBase = this.baseLayer;
+            if (currentBase && currentBase.rasterSettings?.imageUrl === targetUrl) {
+              generation.inputImage = uploaded.name;
+              this.updateRasterSettings(currentBase.id, {
+                uploadedInputName: uploaded.name,
+              });
+            }
+          } catch (err) {
+            console.error("Failed to upload replaced base image:", err);
+            const { gallery } = await import("./gallery.svelte.js");
+            gallery.showToast(locale.t("generation.error_upload_image"), "error");
+          }
+        })();
+      }
 
       this.removeCandidateAndAdvance(target.id, removedIndex);
       return this.baseLayer?.id ?? null;
@@ -1158,12 +1231,7 @@ class CanvasStore {
   }
 
   get shouldHideInpaintMask(): boolean {
-    return (
-      generation.mode === "inpainting" &&
-      this.activePreviewResult !== null &&
-      !this.compareOriginal &&
-      !this.maskEditedSinceResult
-    );
+    return this.activePreviewResult !== null && !this.maskEditedSinceResult;
   }
 
   /**
@@ -1202,11 +1270,20 @@ class CanvasStore {
     this.clearPreparedInpaintOverride();
     this.clearAllResults();
     this.clearInpaintBaseHistory();
+    this.clearCachedLayerCanvases();
     this.inpaintSourceVersion += 1;
     this.originalInpaintInputImageName = null;
     this.originalInpaintWidth = null;
     this.originalInpaintHeight = null;
     this.referenceImageUrl = null;
+    const base = this.baseLayer;
+    if (base) {
+      this.updateRasterSettings(base.id, {
+        imageUrl: null,
+        uploadedInputName: null,
+      });
+      this.clearLayerThumbnail(base.id);
+    }
     void clearCanvasRecovery();
     this.recoverableDraft = null;
     this.pendingRecoveryRestore = false;
@@ -1387,13 +1464,35 @@ class CanvasStore {
     generation.maskImage = null;
     this.persistedMaskPreviewUrl = null;
 
-    if (!this._stageRef) return;
+    const unlockedMasks = this.layers.filter((l) => l.type === "mask" && !l.locked);
+    if (!this._stageRef) {
+      for (const layerMeta of unlockedMasks) {
+        this.deleteCachedLayerCanvas(layerMeta.id);
+        this.clearLayerThumbnail(layerMeta.id);
+      }
+      return;
+    }
     const stageLayers = this._stageRef.getLayers?.() ?? [];
-    for (const layerMeta of this.layers.filter((l) => l.type === "mask" && !l.locked)) {
+    const nonEmptyIds: string[] = [];
+    const targets: { id: string; layer: any }[] = [];
+    for (const layerMeta of unlockedMasks) {
       const layer = stageLayers.find((l: any) => l.id?.() === layerMeta.id);
-      layer?.destroyChildren?.();
-      layer?.batchDraw?.();
-      this.clearLayerThumbnail(layerMeta.id);
+      if (!layer) {
+        this.deleteCachedLayerCanvas(layerMeta.id);
+        continue;
+      }
+      if ((layer.getChildren?.().length ?? 0) > 0) {
+        nonEmptyIds.push(layerMeta.id);
+      }
+      targets.push({ id: layerMeta.id, layer });
+    }
+    if (nonEmptyIds.length > 0) {
+      canvasHistory.snapshotLayers(nonEmptyIds);
+    }
+    for (const { id, layer } of targets) {
+      layer.destroyChildren?.();
+      layer.batchDraw?.();
+      this.clearLayerThumbnail(id);
     }
   }
 
@@ -1521,6 +1620,8 @@ class CanvasStore {
     const sourceNodes = sourceLayer.getChildren?.() ?? [];
     if (!sourceNodes.length) return false;
 
+    canvasHistory.snapshotLayers([sourceLayerMeta.id, maskLayerMeta.id]);
+
     for (const node of sourceNodes) {
       const gco = node.globalCompositeOperation?.();
       if (gco === "destination-out") continue;
@@ -1544,6 +1645,8 @@ class CanvasStore {
     sourceLayer.destroyChildren?.();
     sourceLayer.batchDraw?.();
     maskLayer.batchDraw?.();
+    this.clearLayerThumbnail(sourceLayerMeta.id);
+    this._thumbRefresher?.(maskLayerMeta.id);
 
     this.activeLayerId = maskLayerMeta.id;
     return true;
@@ -1820,19 +1923,24 @@ class CanvasStore {
     const target = this.layers.find((l) => l.id === id);
     if (!target || target.rasterSettings?.isBase) return;
 
-    const sorted = [...this.layers].sort((a, b) => a.order - b.order);
-    const idx = sorted.findIndex((l) => l.id === id);
+    const sameType = this.layers
+      .filter((l) => l.type === target.type && !l.rasterSettings?.isBase)
+      .sort((a, b) => a.order - b.order);
+    const idx = sameType.findIndex((l) => l.id === id);
     if (idx < 0) return;
 
     const swapIdx = direction === "up" ? idx + 1 : idx - 1;
-    if (swapIdx < 0 || swapIdx >= sorted.length) return;
-    if (sorted[swapIdx].rasterSettings?.isBase) return;
+    if (swapIdx < 0 || swapIdx >= sameType.length) return;
 
-    const tmpOrder = sorted[idx].order;
-    sorted[idx].order = sorted[swapIdx].order;
-    sorted[swapIdx].order = tmpOrder;
+    const partner = sameType[swapIdx];
+    const targetOrder = target.order;
+    const partnerOrder = partner.order;
 
-    this.layers = [...sorted];
+    this.layers = this.layers.map((l) => {
+      if (l.id === target.id) return { ...l, order: partnerOrder };
+      if (l.id === partner.id) return { ...l, order: targetOrder };
+      return l;
+    });
   }
 
   renameLayer(id: string, name: string) {
@@ -1955,6 +2063,10 @@ class CanvasStore {
     this.viewport = { zoom: 1, panX: 0, panY: 0 };
   }
 
+  requestZoomToFit() {
+    this.fitRequestCount += 1;
+  }
+
   // Canvas init — creates locked Base raster layer + initial Mask layer
   initCanvas(
     width: number,
@@ -1962,6 +2074,7 @@ class CanvasStore {
     baseSource?: { previewUrl: string; uploadedInputName: string | null },
   ) {
     this.clearSam3();
+    this.clearCachedLayerCanvases();
     for (const url of [...this.ownedBlobUrls]) {
       this.revokeOwnedUrl(url);
     }
